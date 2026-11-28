@@ -36,7 +36,7 @@ CARDS: dict[str, dict] = {
             "read my invoices",
             "bill ka gstin aur amount chahiye automatically",
             "accounts ka kaam kam karna hai, bills se details apne aap nikle",
-        ],    
+        ],
         "not": "Not for writing invoices, and not for answering questions about invoices.",
     },
     "product-descriptions": {
