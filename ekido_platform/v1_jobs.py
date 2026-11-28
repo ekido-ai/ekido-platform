@@ -185,7 +185,7 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
                 status, stored = coordinator("PUT", f"/datasets/{dataset_blob[0]}", dataset_blob[1])
                 if status not in (200, 201):
                     raise AccountError("JOB_REFUSED", "The training data could not be handed over: " + _reason(stored), 502)
-            status, created = coordinator("POST", "/jobs", {"workload": workload, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": body.deadline_seconds})
+            status, created = create_paid_job(coordinator, {"workload": workload, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": body.deadline_seconds})
             if status != 200 and status != 201 or not isinstance(created, dict) or not created.get("job_id"):
                 raise AccountError("JOB_REFUSED", "The job could not be created: " + _reason(created), 422 if status in (400, 422) else 502)
             job_id = created["job_id"]
@@ -215,6 +215,18 @@ def cancel_quietly(post: CoordinatorPost, job_id: str) -> None:
         post("POST", f"/jobs/{job_id}/cancel", None)
     except OSError:
         pass
+
+
+def create_paid_job(post: Callable, body: dict) -> tuple[int, Any]:
+    """`POST /jobs` for a job a rupee order has paid for, saying so (`payment_rail: "fiat"`).
+
+    A Coordinator with an on-chain escrow needs to be told, or it takes the job for an on-chain one and refuses it. A Coordinator that
+    does not know the field, or has no rupee rail configured, refuses the request because of it and has created nothing: ask again
+    without it, which is what such a Coordinator has always received. So neither service has to be deployed before the other."""
+    status, created = post("POST", "/jobs", {**body, "payment_rail": "fiat"})
+    if status == 422 and "payment_rail" in str(created):
+        status, created = post("POST", "/jobs", body)
+    return status, created
 
 
 def _reason(body: Any) -> str:
