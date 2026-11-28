@@ -51,7 +51,7 @@ from .accounts import AccountError, JobOwner, Principal
 from .models import Base, Timestamped, utcnow
 from .payments import HELD, PaymentError, PaymentOrder
 from .v1_datasets import Dataset, Quote, dataset_bytes, recipe_job, split_rows
-from .v1_jobs import cancel_quietly
+from .v1_jobs import cancel_quietly, create_paid_job
 
 GENERATING, REVIEW, APPROVED, TRAINING, REJECTED, FAILED = "GENERATING", "REVIEW", "APPROVED", "TRAINING", "REJECTED", "FAILED"
 SAMPLE_SIZE = 20
@@ -427,7 +427,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
         try:
             spec, policy = _training_job(order.quote, combined)
             budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
-            status, created = post("POST", "/jobs", {"workload": spec, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": 86_400})
+            status, created = create_paid_job(post, {"workload": spec, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": 86_400})
             if status not in (200, 201) or not isinstance(created, dict) or not created.get("job_id"):
                 raise AccountError("JOB_REFUSED", "The training job could not be created.", 422 if status in (400, 422) else 502)
             job_id = created["job_id"]
