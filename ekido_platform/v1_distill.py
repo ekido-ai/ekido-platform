@@ -413,8 +413,11 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
 
     def _start_training(session: Session, row: Distillation, order: PaymentOrder, combined: Dataset, post: CoordinatorPost) -> str:
         """The same claim, budget and link as a normal paid job (`v1_jobs`), on the approved training set."""
-        claim = "claim-" + uuid.uuid4().hex[:28]  # the order must still have no job: one paid order, one job
-        taken = session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id, PaymentOrder.job_id.is_(None)).values(job_id=claim))
+        claim = "claim-" + uuid.uuid4().hex[:28]  # the order must still be paid for and have no job: one paid order, one job
+        if order is None or order.status != HELD:  # refunded (or never paid) while the examples were under review
+            raise AccountError("NOT_PAID", "This order isn't paid any more, so no training can start from it.", 409)
+        taken = session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id, PaymentOrder.job_id.is_(None), PaymentOrder.status == HELD)
+                                .values(job_id=claim))
         session.commit()
         if taken.rowcount != 1:
             raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)

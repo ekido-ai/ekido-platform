@@ -528,6 +528,25 @@ class Approving(Base):
             self.assertEqual(s.scalars(select(JobOwner)).all(), [])
 
 
+class ApproveNeedsThePaymentStillHeld(Base):
+    """An order refunded while the examples are under review must not start a training job: nobody is paying for it any more."""
+
+    def test_approving_after_a_refund_starts_nothing(self):
+        for status in ("REFUNDED", "SETTLED", "NEEDS_REVIEW", "CREATED"):
+            with self.subTest(status=status):
+                self.setUp()
+                order_id, did, _ = self.in_review()
+                with Session(self.engine) as s:
+                    s.get(PaymentOrder, order_id).status = status
+                    s.commit()
+                before = len(self.coordinator.posted("/jobs"))
+                response = self.client("asha@example.com").post(self.url(did, "/approve"))
+                self.assertEqual((response.status_code, response.json()["error"]), (409, "NOT_PAID"), response.text)
+                self.assertEqual(len(self.coordinator.posted("/jobs")), before)
+                with Session(self.engine) as s:
+                    self.assertIsNone(s.get(PaymentOrder, order_id).job_id)
+
+
 class Rejecting(Base):
     def test_rejecting_refunds_the_whole_order_once_and_no_training_starts(self):
         order_id, did, quote = self.in_review()
