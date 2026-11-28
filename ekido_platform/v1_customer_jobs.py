@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
@@ -47,6 +48,47 @@ LIVE_MAX_SECONDS = 1800  # then closed; the page connects again, which checks th
 LIVE_PER_PERSON = 5
 CLOSE_DONE, CLOSE_BAD_ORIGIN, CLOSE_SIGN_IN, CLOSE_NOT_FOUND, CLOSE_TOO_MANY = 1000, 1008, 4401, 4404, 4429
 SESSION_COOKIE = "ekido_session"
+
+
+def _when(value: Any) -> datetime | None:
+    """An event's timestamp, or None when it has none or it is not one."""
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def job_timing(job: dict, events: list[dict], now: datetime | None = None) -> dict[str, Any]:
+    """Only times and counts, for a page that shows how long things take: whether the job waits for a device, how fast the training
+    goes, how long the final check has run and how many checkers have answered. No device or checker is named, listed or identified:
+    a number of answers says nothing about who gave them."""
+    now = now or datetime.now(timezone.utc)
+    first = last = checking = None
+    answered: set[str] = set()
+    no_device = False
+    for event in events if isinstance(events, list) else []:
+        kind, data = event.get("type"), event.get("data") if isinstance(event.get("data"), dict) else {}
+        at = _when(event.get("ts"))
+        if kind == "training.progress" and at is not None:
+            first, last = first or at, at
+        elif kind == "job.state_changed" and data.get("to") == "VALIDATING" and at is not None:
+            checking = at
+        elif kind == "quality.result" and data.get("is_final"):
+            answered.add(str(data.get("verifier", len(answered))))
+        elif kind == "failure.warning" and data.get("rule") == "NO_PROVIDER":
+            no_device = True
+    state = str(job.get("state", ""))
+    steps = [e["data"]["step"] for e in events if isinstance(events, list) and e.get("type") == "training.progress"
+             and isinstance(e.get("data"), dict) and isinstance(e["data"].get("step"), int)]
+    seconds = (last - first).total_seconds() if first and last else None
+    return {
+        "waiting_for_device": no_device and state == "OPEN",
+        "training_seconds": round(seconds, 1) if seconds is not None else None,
+        "steps_per_second": round((max(steps) - min(steps)) / seconds, 2) if seconds and seconds > 0 and len(steps) > 1 else None,
+        "checking_seconds": round(max(0.0, (now - checking).total_seconds()), 1) if checking and state == "VALIDATING" else None,
+        "checks_answered": len(answered),
+    }
 
 
 def customer_view(job: dict, events: list[dict], order: PaymentOrder | None) -> dict[str, Any]:
@@ -84,6 +126,7 @@ def customer_view(job: dict, events: list[dict], order: PaymentOrder | None) -> 
         "moved_devices": recoveries,  # how many times the work moved to another device; never which ones
         "quality": quality,
         "model_ready": state in MODEL_READY,
+        "timing": job_timing(job, events),
         "payment": {"order_id": order.id, "status": order.status, "amount_paise": order.amount_paise} if order else None,
     }
 

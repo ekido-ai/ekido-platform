@@ -12,7 +12,7 @@ from ekido_platform.accounts import OrgMember
 from tests import test_customer_jobs as fixture
 
 ALLOWED = {"job_id", "state", "stage", "recipe_id", "recipe_title", "base_model", "steps_done", "total_steps", "moved_devices", "quality",
-           "model_ready", "payment"}
+           "model_ready", "timing", "payment"}
 DEVICE, JOB, SITE, timeline = fixture.DEVICE, fixture.JOB, fixture.SITE, fixture.timeline
 PATH = f"/v1/jobs/{JOB}/live"
 
