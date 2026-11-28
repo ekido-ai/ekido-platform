@@ -1,5 +1,6 @@
 """Ticket C12: a customer sees their own job's progress and result, and never which devices trained it."""
 import json
+from datetime import datetime, timezone
 import re
 import unittest
 
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ekido_platform.accounts import JobOwner
 from ekido_platform.main import Settings, create_app
-from ekido_platform.v1_customer_jobs import customer_view
+from ekido_platform.v1_customer_jobs import customer_view, job_timing
 
 SITE = "https://ekido.example"
 JOB = "00000000-0000-4000-8000-0000000000aa"
@@ -110,7 +111,28 @@ class CustomerJobs(unittest.TestCase):
     def test_the_view_is_an_allow_list(self):
         view = customer_view({"job_id": JOB, "state": "RUNNING", "spec": SPEC, "anything": DEVICE}, timeline(), None)
         self.assertEqual(set(view), {"job_id", "state", "stage", "recipe_id", "recipe_title", "base_model", "steps_done", "total_steps",
-                                     "moved_devices", "quality", "model_ready", "payment"})
+                                     "moved_devices", "quality", "model_ready", "timing", "payment"})
+
+
+    def test_timing_is_only_times_and_counts(self):
+        at = lambda s: f"2026-11-28T19:{s}+00:00"
+        events = [
+            {"type": "training.progress", "ts": at("30:00"), "data": {"step": 4, **DEVICE}},
+            {"type": "training.progress", "ts": at("30:20"), "data": {"step": 24, **DEVICE}},
+            {"type": "job.state_changed", "ts": at("30:30"), "data": {"to": "VALIDATING"}},
+            {"type": "quality.result", "ts": at("34:00"), "data": {"is_final": True, "accuracy": 0.5, "verdict": "FAIL", "verifier": "0x" + "ab" * 20}},
+        ]
+        now = datetime(2026, 11, 28, 19, 40, 30, tzinfo=timezone.utc)
+        timing = job_timing({"state": "VALIDATING"}, events, now)
+        self.assertEqual(timing, {"waiting_for_device": False, "training_seconds": 20.0, "steps_per_second": 1.0, "checking_seconds": 600.0, "checks_answered": 1})
+        self.assertNotIn("ab" * 20, json.dumps(timing))
+        self.assertEqual(job_timing({"state": "RUNNING"}, events, now)["checking_seconds"], None)  # only while it is being checked
+
+    def test_a_job_with_no_device_says_it_is_waiting(self):
+        waiting = [{"type": "failure.warning", "ts": "2026-11-28T19:00:00+00:00", "data": {"rule": "NO_PROVIDER", "detail": "anything"}}]
+        self.assertTrue(job_timing({"state": "OPEN"}, waiting)["waiting_for_device"])
+        self.assertFalse(job_timing({"state": "RUNNING"}, waiting)["waiting_for_device"])  # a device took it since
+        self.assertEqual(job_timing({"state": "OPEN"}, [{"type": "training.progress", "ts": "not a time", "data": {"step": 1}}])["training_seconds"], None)
 
 
 if __name__ == "__main__":
