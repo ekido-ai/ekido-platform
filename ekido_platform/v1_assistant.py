@@ -234,7 +234,7 @@ class SharedRefusalBreaker(RefusalBreaker):
 
 def build_assistant_router(engine: Engine, principal: Callable, engine_url: str, state_secret: str, *,
                            guard_url: str = '', transport=None, limiter: RateLimit | None = None,
-                           breaker: RefusalBreaker | None = None) -> APIRouter:
+                           breaker: RefusalBreaker | None = None, open_to_all: bool = False) -> APIRouter:
     router = APIRouter(prefix='/v1')
     try:
         model = AssistantModel(engine_url, transport=transport) if engine_url else None
@@ -267,7 +267,8 @@ def build_assistant_router(engine: Engine, principal: Callable, engine_url: str,
         org_id = team_of(who, body.org_id)
         with Session(engine) as session:
             switch = session.get(AssistantTeam, org_id)
-            if switch is None or not switch.enabled:
+            # A team's own switch wins; a team nobody switched follows the server's setting.
+            if not (switch.enabled if switch is not None else open_to_all):
                 raise AccountError('ASSISTANT_NOT_ENABLED', 'The assistant is not switched on for this team yet.', 403)
             dataset = None
             if body.dataset_id is not None:

@@ -204,6 +204,43 @@ class AssistantRoute(unittest.TestCase):
         self.assertEqual(TestClient(app).post(self.url, json={'message': 'hi'}).status_code, 401)  # identity first
 
 
+class OpenToAll(unittest.TestCase):
+    """The server setting that opens the assistant to teams nobody switched; a team's own switch still wins."""
+
+    def ask(self, open_to_all, switched):
+        def respond(request):
+            if request.url.port == 9001:
+                return httpx.Response(200, json={'choices': [{'message': {'content': 'Safety: Safe\nCategories: None'}}]})
+            body = json.loads(request.content)
+            content = {'decision': 'allow'} if body['messages'][0]['content'] == POLICY_SYSTEM else {
+                'action': 'propose', 'recipe_id': 'ticket-sorter-hinglish', 'language': 'en', 'kind': None}
+            return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(content)}}]})
+
+        settings = Settings(database_url='sqlite://', _env_file=None, email_sender='log', site_url=SITE, cors_origins=[SITE],
+                            session_cookie_secure=False, assistant_engine_url='http://127.0.0.1:9000',
+                            assistant_guard_url='http://127.0.0.1:9001', assistant_state_secret=SECRET, assistant_open_to_all=open_to_all)
+        app = create_app(settings, assistant_transport=httpx.MockTransport(respond))
+        with Session(app.state.engine) as session:
+            user, _ = accounts.finish_login(session, accounts.start_login(session, 'a@example.com'))
+            org = accounts.create_org(session, user.id, 'Team')
+            _, key = accounts.create_api_key(session, org.id, user.id, 'jobs', 'test', ['jobs'])
+            if switched is not None:
+                session.add(AssistantTeam(org_id=org.id, enabled=switched))
+            session.commit()
+        return TestClient(app).post('/v1/assistant/messages', headers={'authorization': f'Bearer {key}'}, json={'message': 'sort support tickets'})
+
+    def test_closed_by_default(self):
+        self.assertEqual(self.ask(False, None).status_code, 403)
+
+    def test_open_to_a_team_nobody_switched(self):
+        self.assertEqual(self.ask(True, None).status_code, 200)
+
+    def test_a_team_switched_off_stays_off(self):
+        response = self.ask(True, False)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn('ASSISTANT_NOT_ENABLED', response.text)
+
+
 class GuardStep(AssistantRoute):
     """Qwen3Guard screens every message before our own policy check (decision G1, 24 Nov)."""
 
