@@ -33,7 +33,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from ekido_core.canonical import document_hash
 from ekido_core.job_spec import LLM_BASES, MODEL_REVISIONS, spec_problems
 from ekido_core.quotes import QuoteError, make_quote, verify_quote
-from ekido_core.recipes import RECIPES, eval_set_hash, recipe
+from ekido_core.recipes import RECIPES, eval_set_hash, eval_version_document, quote_scoring, recipe
 
 from . import accounts
 from .accounts import AccountError, Principal
@@ -238,8 +238,8 @@ def recipe_job(quote: dict, dataset: Dataset) -> tuple[dict, dict]:
         "bootstrap_resamples": 2000,
         "eval_set_hash": eval_set_hash(r.recipe_id, split_rows(dataset.content, "test")),
         # Which scoring rule judged it: the recipe's own definition, hashed.
-        "eval_version_hash": document_hash({"recipe_id": r.recipe_id, "metric": r.metric, "floor": r.floor, "pass_score": r.pass_score,
-                                            "labels": list(r.labels), "instruction": r.instruction}),
+        # The rule the quote promised: a quote made before the fact check existed keeps its old hash and its old rule (ekido-core#150).
+        "eval_version_hash": document_hash(eval_version_document(r.recipe_id, quote_scoring(quote))),
     }
     return spec, policy
 
