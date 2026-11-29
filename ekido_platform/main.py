@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     # Qwen3Guard's engine (loopback). Required: without it the assistant answers 503.
     assistant_guard_url: str = ""
     assistant_state_secret: str = ""
+    # True: every team may use the assistant unless an operator switched that team off. False (default): only teams switched on.
+    assistant_open_to_all: bool = False
     # Messages one person may send the assistant per window (seconds). The defaults are the product's limit; staging raises them only to
     # run the evaluation sets, which send more than 20 messages in ten minutes.
     assistant_rate_limit: int = Field(default=20, ge=1, le=100_000)
@@ -125,6 +127,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     from .v1_assistant import SharedRateLimit, SharedRefusalBreaker, build_assistant_router
     app.include_router(build_assistant_router(engine, principal, settings.assistant_engine_url,
         settings.assistant_state_secret, guard_url=settings.assistant_guard_url, transport=assistant_transport,
+        open_to_all=settings.assistant_open_to_all,
         limiter=SharedRateLimit(cache, settings.assistant_rate_limit, settings.assistant_rate_window),
         breaker=SharedRefusalBreaker(cache, settings.assistant_refusal_limit)))
 
