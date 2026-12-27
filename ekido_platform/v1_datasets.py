@@ -14,7 +14,6 @@ A team sees only its own datasets and quotes; anything else looks missing (404),
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import threading
@@ -35,7 +34,7 @@ from ekido_core.job_spec import LLM_BASES, MODEL_REVISIONS, spec_problems
 from ekido_core.quotes import QuoteError, make_quote, verify_quote
 from ekido_core.recipes import RECIPES, eval_set_hash, eval_version_document, quote_scoring, recipe
 
-from . import accounts
+from . import accounts, data_lock
 from .accounts import AccountError, Principal
 from .models import Base, Timestamped, utcnow
 from .trusted_proxies import Networks, proxy_client
@@ -58,6 +57,7 @@ class Dataset(Timestamped, Base):
     test_rows: Mapped[int] = mapped_column(Integer)
     redactions: Mapped[dict] = mapped_column(JSON, default=dict)  # counts per kind, never values
     content: Mapped[bytes] = mapped_column(LargeBinary)
+    wrapped_key: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
 
 
 class Quote(Base):
@@ -204,7 +204,7 @@ def split_rows(content: bytes, split: str) -> list[dict]:
     return [row for row in rows if row.get("split") == split]
 
 
-def recipe_job(quote: dict, dataset: Dataset) -> tuple[dict, dict]:
+def recipe_job(quote: dict, dataset: Dataset, content: bytes) -> tuple[dict, dict]:
     """The llm-lora/v1 spec and quality policy for a paid quote: exactly the plan that was priced, never more."""
     if dataset.sha256 != quote["dataset_sha256"] or dataset.recipe_id != quote["recipe_id"]:
         raise AccountError("QUOTE_MISMATCH", "This quote is for different data.", 409)
@@ -238,7 +238,7 @@ def recipe_job(quote: dict, dataset: Dataset) -> tuple[dict, dict]:
         "non_inferiority_margin": 0.02,
         "confidence": 0.95,
         "bootstrap_resamples": 2000,
-        "eval_set_hash": eval_set_hash(r.recipe_id, split_rows(dataset.content, "test")),
+        "eval_set_hash": eval_set_hash(r.recipe_id, split_rows(content, "test")),
         # Which scoring rule judged it: the recipe's own definition, hashed.
         # The rule the quote promised: a quote made before the fact check existed keeps its old hash and its old rule (ekido-core#150).
         "eval_version_hash": document_hash(eval_version_document(r.recipe_id, quote_scoring(quote))),
@@ -247,7 +247,7 @@ def recipe_job(quote: dict, dataset: Dataset) -> tuple[dict, dict]:
 
 
 def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Callable[[], Any] = lambda: None,
-                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = ()) -> APIRouter:
+                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = (), *, wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -294,8 +294,8 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
         if len(content) > MAX_DATASET_BYTES:
             raise AccountError("TOO_LARGE", "These rows are larger than 20 MB; use fewer or shorter examples.", 413)
         redactions = {kind[:32]: count for kind, count in body.redactions.items() if 0 <= count <= 10_000_000}
-        dataset = Dataset(org_id=org_id, recipe_id=body.recipe_id, sha256=hashlib.sha256(content).hexdigest(), bytes=len(content),
-                          train_rows=len(body.train), test_rows=len(body.test), redactions=redactions, content=content)
+        dataset = Dataset(org_id=org_id, recipe_id=body.recipe_id, train_rows=len(body.train), test_rows=len(body.test), redactions=redactions)
+        data_lock.store_dataset(dataset, content, wrapper)
         session.add(dataset)
         session.commit()
         return {"dataset_id": dataset.id, "recipe_id": dataset.recipe_id, "sha256": dataset.sha256, "bytes": dataset.bytes,

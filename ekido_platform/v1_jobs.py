@@ -25,7 +25,7 @@ from sqlalchemy import select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import accounts
+from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
 from .payments import HELD, PaymentOrder
 
@@ -126,7 +126,7 @@ def workload_problems(quote: dict, workload: dict) -> list[str]:
     return problems
 
 
-def build_jobs_router(engine: Engine, principal: Callable, coordinator: CoordinatorPost) -> APIRouter:
+def build_jobs_router(engine: Engine, principal: Callable, coordinator: CoordinatorPost, *, wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -163,8 +163,9 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
             dataset = session.get(Dataset, quote_row.dataset_id) if quote_row is not None else None
             if dataset is None:
                 raise AccountError("NOT_FOUND", "The data for this quote is gone.", 404)
-            workload, policy = recipe_job(order.quote, dataset)
-            dataset_blob = (dataset.sha256, dataset.content)
+            content = data_lock.read_dataset(dataset, wrapper)
+            workload, policy = recipe_job(order.quote, dataset, content)
+            dataset_blob = (dataset.sha256, content)
         else:
             if body.workload is None or body.policy is None:
                 raise AccountError("BAD_REQUEST", "An order_id needs its workload and policy.", 422)

@@ -19,6 +19,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
 from .accounts import AccountError
+from .data_lock import make_wrapper
 from .models import Base
 from .trusted_proxies import parse_proxies
 from .v1_accounts import LogEmail, NoEmail, SesEmail, SmtpEmail, build_router, error
@@ -32,6 +33,10 @@ class Settings(BaseSettings):
     trusted_proxies: str = ""
 
     database_url: str = "sqlite://"
+    data_key_wrap: str = Field(default="", repr=False)
+    kms_key_id: str = "alias/ekido-data"
+    kms_region: str = "ap-south-1"
+    local_wrap_identity: str = Field(default="", repr=False)
     # Where sign-in links point, and how they're sent: "none", "log" (development only), "ses" or "smtp".
     site_url: str = "http://localhost:3100"
     email_sender: str = "none"
@@ -93,6 +98,7 @@ def create_engine_for(database_url: str) -> Engine:
 
 def create_app(settings: Settings | None = None, engine: Engine | None = None, *, assistant_transport=None) -> FastAPI:
     settings = settings or Settings()
+    wrapper = make_wrapper(settings)
     proxies = parse_proxies(settings.trusted_proxies)
     engine = engine or create_engine_for(settings.database_url)
     # SQLite (tests): create the tables. Postgres: the schema belongs to the migrations in apps/platform/alembic,
@@ -158,15 +164,15 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     from .v1_internal import build_internal_router
     from .v1_privacy import build_privacy_router
 
-    app.include_router(build_internal_router(engine, settings.internal_token, rail))
+    app.include_router(build_internal_router(engine, settings.internal_token, rail, wrapper=wrapper))
     from .v1_jobs import build_jobs_router, coordinator_poster
 
     app.state.coordinator_post = coordinator_poster(settings.coordinator_url, settings.coordinator_token)  # tests replace this
-    app.include_router(build_jobs_router(engine, principal, lambda *a: app.state.coordinator_post(*a)))
+    app.include_router(build_jobs_router(engine, principal, lambda *a: app.state.coordinator_post(*a), wrapper=wrapper))
     from .v1_distill import build_distill_router
 
     # Ticket 154 (Platform half): few examples, generated rows, the customer approves before training.
-    app.include_router(build_distill_router(engine, principal, lambda *a: app.state.coordinator_post(*a), lambda: getattr(app.state, "payment_rail", None)))
+    app.include_router(build_distill_router(engine, principal, lambda *a: app.state.coordinator_post(*a), lambda: getattr(app.state, "payment_rail", None), wrapper=wrapper))
     from .v1_customer_jobs import build_customer_jobs_router
 
     # Ticket C12: the customer's own jobs and models, allow-listed so no device identity ever reaches them.
@@ -177,7 +183,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     from .v1_datasets import build_datasets_router
 
     # Ticket C9: recipes, datasets, quotes and orders. The rail and key id are read per request (tests set the rail).
-    app.include_router(build_datasets_router(engine, principal, proxies=proxies, payment_rail=lambda: getattr(app.state, "payment_rail", None),
+    app.include_router(build_datasets_router(engine, principal, wrapper=wrapper, proxies=proxies, payment_rail=lambda: getattr(app.state, "payment_rail", None),
                                              razorpay_key_id=lambda: settings.razorpay_key_id if getattr(app.state, "payment_rail", None) else ""))
 
     app.include_router(build_invoices_router(engine, principal, seller=Party(settings.seller_name, (), settings.seller_gstin or None), test_mode=settings.invoice_test_mode))
