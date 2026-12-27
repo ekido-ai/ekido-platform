@@ -51,7 +51,7 @@ requests==2.34.2
 rlp==5.0.0
 safetensors==0.8.0
 setuptools==84.1.0
-SQLAlchemy==2.1.8
+SQLAlchemy==2.1.10
 starlette==1.10.0
 sympy==1.14.0
 toolz==1.2.0
