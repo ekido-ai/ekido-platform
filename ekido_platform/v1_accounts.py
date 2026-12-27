@@ -46,7 +46,7 @@ class NoEmail:
 
 
 class LogEmail:
-    """Staging and development only: writes the link to the server log instead of sending it."""
+    """Development only: writes the link to the server log instead of sending it."""
 
     def send_login_link(self, email: str, link: str) -> None:
         log.warning("sign-in link for %s (EMAIL_SENDER=log, not for production): %s", email, link)
