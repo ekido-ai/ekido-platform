@@ -367,11 +367,11 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
     def download(model_id: str, who: Principal = Depends(principal)) -> Response:
         """The trained model as a zip (weights, manifest and a script to try it), only once it has passed."""
         with Session(engine) as session:
-            own(session, who, model_id)
-        if not view(model_id)["model_ready"]:
+            job_id = own(session, who, model_id).job_id  # the stored id, never the text from the address
+        if not view(job_id)["model_ready"]:
             raise AccountError("NOT_READY", "This model hasn't passed its check yet, so there's nothing to download.", 409)
         base, token = coordinator_url()
-        request = urllib.request.Request(base.rstrip("/") + f"/jobs/{urllib.parse.quote(model_id, safe='')}/model")
+        request = urllib.request.Request(base.rstrip("/") + f"/jobs/{urllib.parse.quote(job_id, safe='')}/model")
         forward_request_id(request)
         if token:
             request.add_header("Authorization", f"Bearer {token}")
@@ -384,7 +384,7 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             raise AccountError("UNAVAILABLE", "The model file isn't reachable right now. Try again in a minute.", 503) from None
         if len(data) > MAX_MODEL_BYTES:
             raise AccountError("TOO_LARGE", "This model is too large to download here.", 502)
-        name = f"ekido-model-{model_id[:8]}.zip"
+        name = f"ekido-model-{job_id[:8]}.zip"
         return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
 
     return router
