@@ -17,13 +17,17 @@ SPEC = {"template": "llm-lora/v1", "recipe_id": "ticket-sorter-hinglish", "model
         "total_logical_steps": 60, "dataset": {"sha256": "a" * 64}}
 DEVICE = {"provider_id": "prov-secret-1", "name": "Ravi's RTX 4090", "wallet_address": "0x" + "ab" * 20, "gpu_model": "RTX 4090"}
 
+# The stages the Coordinator sends, in order, for ONE device failure (orchestrator.py, `_step`).
+RECOVERY = ("DETECTED", "FENCED", "SELECT_CHECKPOINT", "FIND_CANDIDATES", "COMPILE", "ASSIGN", "RESTORE", "RESUMED")
+
 
 def timeline(final_verdict=None):
     events = [
         {"type": "training.progress", "data": {"step": 20, "total_steps": 60, **DEVICE}},
         {"type": "failure.detected", "data": {"cause": "heartbeat lost", **DEVICE}},
-        {"type": "recovery.step", "data": {"phase": "resumed", **DEVICE}},
-        {"type": "checkpoint.accepted", "data": {"logical_step": 45, "signer": DEVICE["wallet_address"]}},
+        *({"type": "recovery.step", "data": {"attempt": 2, "stage": stage, "detail": f"on {DEVICE['name']}", "lost_steps": None, "fencing_token": 2, **DEVICE}}
+          for stage in RECOVERY),
+        {"type": "checkpoint.accepted", "data": {"step": 45, "signer": DEVICE["wallet_address"]}},
     ]
     if final_verdict:
         events.append({"type": "quality.result", "data": {"is_final": True, "accuracy": 0.86, "verdict": final_verdict, "verifier": "0x" + "cd" * 20}})
@@ -74,6 +78,16 @@ class CustomerJobs(unittest.TestCase):
         self.assertEqual((body["recipe_id"], body["quality"]["floor"], body["quality"]["score"], body["model_ready"]), ("ticket-sorter-hinglish", 0.8, None, False))
         self.assert_no_device(body)
         self.assert_no_device(self.client.get(f"/v1/orgs/{self.org}/jobs").json())
+
+    def test_only_a_finished_recovery_counts_as_a_move(self):
+        def moved(*stages):
+            events = [{"type": "recovery.step", "data": {"stage": s}} for s in stages]
+            return customer_view({"job_id": JOB, "state": "RUNNING", "spec": SPEC}, events, None)["moved_devices"]
+
+        self.assertEqual(moved(*RECOVERY), 1)
+        self.assertEqual(moved(*RECOVERY, *RECOVERY), 2)
+        self.assertEqual(moved(*RECOVERY[:-1]), 0)  # still looking for a device
+        self.assertEqual(moved("DETECTED", "FENCED", "ABORT"), 0)
 
     def test_a_passed_job_is_a_model_with_its_score(self):
         self.state, self.events = "SETTLED", timeline("PASS")

@@ -100,10 +100,10 @@ def customer_view(job: dict, events: list[dict], order: PaymentOrder | None) -> 
         kind, data = event.get("type"), event.get("data") if isinstance(event.get("data"), dict) else {}
         if kind == "training.progress" and isinstance(data.get("step"), int):
             steps_done = max(steps_done, data["step"])
-        elif kind == "checkpoint.accepted" and isinstance(data.get("logical_step"), int):
-            steps_done = max(steps_done, data["logical_step"])
-        elif kind == "recovery.step" and data.get("phase") in (None, "resumed", "RESUMED"):
-            recoveries += 1
+        elif kind == "checkpoint.accepted" and isinstance(data.get("step"), int):
+            steps_done = max(steps_done, data["step"])
+        elif kind == "recovery.step" and data.get("stage") == "RESUMED":
+            recoveries += 1  # one recovery sends about eight steps; only RESUMED means the work moved
         elif kind == "quality.result" and data.get("is_final") and isinstance(data.get("accuracy"), (int, float)):
             final = data
     recipe = RECIPES.get(spec.get("recipe_id", ""))
