@@ -25,6 +25,7 @@ BODY = {"workload": WORKLOAD, "policy": {"min": 1}}
 class FakeCoordinator:
     def __init__(self):
         self.calls, self.create_status, self.start_status, self.down, self.slow_start = [], 200, 200, False, False
+        self.cancel_status, self.state = 200, "ASSIGNED"
 
     def __call__(self, method, path, body):
         self.calls.append((method, path, body))
@@ -32,6 +33,14 @@ class FakeCoordinator:
             raise OSError("down")
         if path == "/jobs":
             return self.create_status, ({"job_id": "job-1", "state": "OPEN"} if self.create_status == 200 else {"detail": "bad spec"})
+        if path.endswith("/cancel"):
+            if self.cancel_status is None:
+                raise OSError("cancel timed out")
+            return self.cancel_status, {}
+        if method == "GET" and path == "/jobs/job-1":
+            if self.state is None:
+                raise OSError("state unavailable")
+            return 200, {"state": self.state}
         if path.endswith("/activate"):
             if self.slow_start:
                 raise TimeoutError("activation took too long")
@@ -100,14 +109,14 @@ class Start(Base):
         self.assertEqual([c[1] for c in self.coordinator.calls], ["/jobs", "/jobs/job-1/activate", "/jobs/job-1/cancel"])
         self.assertIsNone(self.order_row(order_id))
 
-    def test_a_second_start_from_the_same_order_is_refused_and_calls_nothing(self):
+    def test_a_second_start_only_checks_the_linked_jobs_state(self):
         org = self.org()
         order_id, _ = self.order(org)
         self.start("asha@example.com", org, order_id)
         before = len(self.coordinator.calls)
         r = self.start("asha@example.com", org, order_id)
         self.assertEqual((r.status_code, (r.json().get("error") or r.json().get("code") or r.json().get("detail"))), (409, "ALREADY_STARTED"))
-        self.assertEqual(len(self.coordinator.calls), before)
+        self.assertEqual(self.coordinator.calls[before:], [("GET", "/jobs/job-1", None)])
 
     def test_two_requests_at_once_start_exactly_one_job(self):
         org = self.org()
@@ -148,6 +157,105 @@ class Start(Base):
         order_id, _ = self.order(org)
         self.assertEqual(self.start("asha@example.com", org, order_id, budget_usdc="9999").status_code, 422)
         self.assertEqual(self.start("asha@example.com", org, order_id, deadline_seconds=0).status_code, 422)
+
+
+class Activation(Base):
+    def setUp(self):
+        super().setUp()
+        self.team = self.org()
+        self.order_id, _ = self.order(self.team)
+
+    def submit(self):
+        return self.start("asha@example.com", self.team, self.order_id)
+
+    def check_link(self):
+        self.assertEqual(self.order_row(self.order_id), "job-1")
+        with Session(self.engine) as s:
+            self.assertEqual(s.execute(select(JobOwner.job_id, JobOwner.org_id)).all(), [("job-1", self.team)])
+        self.assertEqual(sum(path == "/jobs" for _, path, _ in self.coordinator.calls), 1)
+
+    def test_timeout_with_refused_cancel_returns_running_job(self):
+        self.coordinator.slow_start = True
+        self.coordinator.cancel_status, self.coordinator.state = 409, "RUNNING"
+        r = self.submit()
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.json(), {"job_id": "job-1", "order_id": self.order_id, "state": "RUNNING"})
+        self.assertEqual(self.coordinator.calls[-2:], [("POST", "/jobs/job-1/cancel", None), ("GET", "/jobs/job-1", None)])
+        self.check_link()
+
+    def test_unreachable_cancel_and_state_keep_the_job_visible(self):
+        self.coordinator.slow_start = True
+        self.coordinator.cancel_status, self.coordinator.state = None, None
+        r = self.submit()
+        self.assertEqual((r.status_code, r.json()["error"]), (503, "UNAVAILABLE"))
+        self.check_link()
+        self.assertIn("may still be starting", r.text.lower())
+        self.assertIn("try again", r.text.lower())
+        self.assertNotIn("charg", r.text.lower())
+        self.assertEqual(self.submit().status_code, 503)
+        self.check_link()
+
+    def test_server_error_with_cancelled_state_frees_the_order(self):
+        self.coordinator.start_status = 502
+        self.coordinator.cancel_status, self.coordinator.state = None, "CANCELLED"
+        self.assertEqual(self.submit().status_code, 502)
+        self.assertIsNone(self.order_row(self.order_id))
+        with Session(self.engine) as s:
+            self.assertIsNone(s.get(JobOwner, "job-1"))
+
+    def test_server_error_then_open_retry_activates_only_the_original_job(self):
+        self.coordinator.start_status = 500
+        self.coordinator.cancel_status, self.coordinator.state = 503, "OPEN"
+        r = self.submit()
+        self.assertEqual((r.status_code, r.json()["error"]), (503, "UNAVAILABLE"))
+        self.check_link()
+        before = len(self.coordinator.calls)
+        ravi = self.org("ravi@example.com")
+        self.assertEqual(self.start("ravi@example.com", ravi, self.order_id).status_code, 404)
+        self.assertIn(self.start("ravi@example.com", self.team, self.order_id).status_code, (403, 404))
+        self.assertEqual(len(self.coordinator.calls), before)
+        self.coordinator.start_status = 200
+        r = self.submit()
+        self.assertEqual((r.status_code, r.json()["job_id"], r.json()["state"]), (201, "job-1", "ASSIGNED"))
+        self.assertEqual(self.coordinator.calls[before:], [("GET", "/jobs/job-1", None), ("POST", "/jobs/job-1/activate", None)])
+        self.check_link()
+
+    def test_a_retry_never_cancels_the_job_or_frees_the_order(self):
+        # A cancelled job's order is refunded, so freeing the order here could start a second job on refunded money.
+        self.assertEqual(self.submit().status_code, 201)
+        self.coordinator.state = "OPEN"
+        for body in ({"quote_id": "q"}, dict(BODY, order_id=self.order_id)):
+            for slow, status, expected in ((True, 200, 503), (False, 502, 503), (False, 409, 422)):
+                self.coordinator.slow_start, self.coordinator.start_status = slow, status
+                before = len(self.coordinator.calls)
+                self.assertEqual(self.client().post(f"/v1/orgs/{self.team}/jobs", json=body).status_code, expected)
+                self.assertNotIn(("POST", "/jobs/job-1/cancel", None), self.coordinator.calls[before:])
+                self.check_link()
+
+    def test_two_open_retries_share_one_job_and_owner(self):
+        self.assertEqual(self.submit().status_code, 201)
+        self.coordinator.state = "OPEN"
+        barrier = threading.Barrier(2, timeout=5)
+
+        def simultaneous(method, path, body):
+            reply = self.coordinator(method, path, body)
+            if method == "GET":
+                barrier.wait()
+            return reply
+
+        self.app.state.coordinator_post = simultaneous
+        other = TestClient(self.app)
+        other.cookies.update(self.client().cookies)
+        results = []
+
+        def retry(client):
+            results.append(client.post(f"/v1/orgs/{self.team}/jobs", json=dict(BODY, order_id=self.order_id)).status_code)
+
+        threads = [threading.Thread(target=retry, args=(c,)) for c in (self.client(), other)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(results, [201, 201])
+        self.check_link()
 
 
 class Workload(Base):
