@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "sqlite://"
-    # Where sign-in links point, and how they're sent: "none", "log" (staging only), "ses" or "smtp".
+    # Where sign-in links point, and how they're sent: "none", "log" (development only), "ses" or "smtp".
     site_url: str = "http://localhost:3100"
     email_sender: str = "none"
     email_from: str = ""
@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     assistant_state_secret: str = ""
     # True: every team may use the assistant unless an operator switched that team off. False (default): only teams switched on.
     assistant_open_to_all: bool = False
-    # Messages one person may send the assistant per window (seconds). The defaults are the product's limit; staging raises them only to
+    # Messages one person may send the assistant per window (seconds). The defaults are the product's limit; raise them only to
     # run the evaluation sets, which send more than 20 messages in ten minutes.
     assistant_rate_limit: int = Field(default=20, ge=1, le=100_000)
     assistant_rate_window: int = Field(default=600, ge=1, le=86_400)
