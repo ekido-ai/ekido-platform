@@ -133,7 +133,7 @@ def main() -> None:
     try:
         settings = Settings()
         wrapper = None if args.dry_run else make_wrapper(settings)
-        engine = create_engine_for(settings.database_url)
+        engine = create_engine_for(settings.database_url, settings)
         try:
             lock_existing(engine, wrapper, dry_run=args.dry_run)
         finally:

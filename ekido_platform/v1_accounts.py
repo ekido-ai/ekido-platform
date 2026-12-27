@@ -166,6 +166,7 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
     def key_caller(session: Session, secret: str) -> Principal | None:
         def load() -> dict | None:
             found = accounts.principal_for_key(session, secret)  # also records when the key was last used
+            session.close()
             return found and {"org_id": found.org_id, "key_id": found.key_id, "mode": found.mode, "scopes": list(found.scopes)}
 
         known = cache.caller("key", secret, load) if secret.startswith(("ek_test_", "ek_live_")) else None
@@ -177,6 +178,7 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
 
         def load() -> dict | None:
             found = accounts.live_session(session, token)
+            session.close()
             return found and {"user_id": found[0], "expires": found[1].timestamp()}
 
         known = cache.caller("session", token, load)
@@ -256,6 +258,7 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
         user_id = accounts.add_member(session, org_id, body.email, body.role)
         token = accounts.start_login(session, body.email, purpose="invite")
         invite = Invite(team=session.get(accounts.Org, org_id).name, inviter=accounts.inviter_label(session, who.user_id), role=body.role, site_url=site_url)
+        session.close()
         sender.send_invite(accounts.normalise_email(body.email), f"{site_url.rstrip('/')}/login/verify?token={token}", invite)
         return {"user_id": user_id, "invited": True}
 

@@ -27,12 +27,13 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from ekido_core.recipes import RECIPES
 
 from . import accounts
 from .accounts import AccountError, JobOwner, Principal
+from .model_download import model_response
 from .payments import PaymentOrder
 from .request_id import forward_request_id
 from .v1_inference_authority import allowed_engine_hosts, model_manifest
@@ -252,11 +253,17 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             raise AccountError("UNAVAILABLE", "Training status isn't reachable right now. Try again in a minute.", 502)
         return body
 
-    def view(job_id: str, *, detail: bool = False) -> dict[str, Any]:
+    # Only what a customer sees of an order: its quote can be large.
+    order_fields = load_only(PaymentOrder.id, PaymentOrder.job_id, PaymentOrder.status, PaymentOrder.amount_paise)
+
+    def view(job_id: str, *, detail: bool = False, orders: dict[str, PaymentOrder] | None = None) -> dict[str, Any]:
         quoted = urllib.parse.quote(job_id, safe="")
         job, events = read(f"/jobs/{quoted}"), read(f"/jobs/{quoted}/timeline")
-        with Session(engine) as session:
-            order = session.scalar(select(PaymentOrder).where(PaymentOrder.job_id == job_id))
+        if orders is not None:
+            order = orders.get(job_id)
+        else:
+            with Session(engine) as session:
+                order = session.scalar(select(PaymentOrder).options(order_fields).where(PaymentOrder.job_id == job_id))
         job = job if isinstance(job, dict) else {}
         result = customer_view(job, events if isinstance(events, list) else [], order,
                                serving=serving if detail and job.get("job_id") == job_id else None)
@@ -268,12 +275,13 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
         """The team's jobs, the last ordered first. One the Coordinator no longer has is left out."""
         with Session(engine) as session:
             accounts.require_role(session, who, org_id, "owner", "admin", "member")
-            ids = list(session.scalars(
-                select(JobOwner.job_id).outerjoin(PaymentOrder, PaymentOrder.job_id == JobOwner.job_id).where(JobOwner.org_id == org_id)
-                .order_by(PaymentOrder.created_at.desc().nulls_last(), JobOwner.job_id).limit(look_at)))
-        for job_id in ids:
+            rows = session.execute(
+                select(JobOwner.job_id, PaymentOrder).options(order_fields).outerjoin(PaymentOrder, PaymentOrder.job_id == JobOwner.job_id)
+                .where(JobOwner.org_id == org_id).order_by(PaymentOrder.created_at.desc().nulls_last(), JobOwner.job_id).limit(look_at)).all()
+        orders = {job_id: order for job_id, order in rows if order is not None}
+        for job_id, _ in rows:
             try:
-                yield view(job_id)
+                yield view(job_id, orders=orders)
             except AccountError as exc:
                 if exc.status != 404:
                     raise
@@ -386,14 +394,10 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             request.add_header("Authorization", f"Bearer {token}")
         try:
             with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=120) as response:
-                data = response.read(MAX_MODEL_BYTES + 1)
+                return model_response(response, f"ekido-model-{job_id[:8]}.zip", MAX_MODEL_BYTES)
         except urllib.error.HTTPError as error:
             raise AccountError("NOT_READY" if error.code == 404 else "UNAVAILABLE", "The model file isn't available right now.", 409 if error.code == 404 else 502) from None
         except OSError:
             raise AccountError("UNAVAILABLE", "The model file isn't reachable right now. Try again in a minute.", 503) from None
-        if len(data) > MAX_MODEL_BYTES:
-            raise AccountError("TOO_LARGE", "This model is too large to download here.", 502)
-        name = f"ekido-model-{job_id[:8]}.zip"
-        return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
 
     return router

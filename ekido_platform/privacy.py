@@ -28,7 +28,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, delete, func, select
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, delete, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .accounts import AccountError, ApiKey, Consent, InferenceUsage, JobOwner, LoginToken, Org, OrgMember, UserEmail, WebSession
@@ -55,6 +55,7 @@ class ErasureTask(Timestamped, Base):
     """One thing another service must destroy: for a job of an erased team, its datasets, checkpoints, models and job key."""
 
     __tablename__ = "erasure_tasks"
+    __table_args__ = (Index("ix_erasure_tasks_status_created_at_id", "status", "created_at", "id"),)
     deletion_id: Mapped[str] = mapped_column(ForeignKey("deletion_requests.id"), index=True)
     kind: Mapped[str] = mapped_column(String(24), default="job_data")
     ref: Mapped[str] = mapped_column(String(64))  # the job id

@@ -15,6 +15,7 @@ A team sees only its own datasets and quotes; anything else looks missing (404),
 from __future__ import annotations
 
 import ipaddress
+import io
 import json
 import threading
 import time
@@ -56,7 +57,7 @@ class Dataset(Timestamped, Base):
     train_rows: Mapped[int] = mapped_column(Integer)
     test_rows: Mapped[int] = mapped_column(Integer)
     redactions: Mapped[dict] = mapped_column(JSON, default=dict)  # counts per kind, never values
-    content: Mapped[bytes] = mapped_column(LargeBinary)
+    content: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
     wrapped_key: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
 
 
@@ -195,8 +196,12 @@ def dataset_bytes(recipe_id: str, train: list[dict], test: list[dict]) -> bytes:
     """One JSONL line per row with its split, keys sorted and values trimmed: the same rows always give the same bytes."""
     r = recipe(recipe_id)
     clean = lambda row: {column: row[column].strip() for column in r.columns}
-    lines = [json.dumps({"split": split, **clean(row)}, ensure_ascii=False, sort_keys=True) for split, rows in (("train", train), ("test", test)) for row in rows]
-    return ("\n".join(lines) + "\n").encode("utf-8")
+    data = io.BytesIO()
+    for split, rows in (("train", train), ("test", test)):
+        for row in rows:
+            data.write(json.dumps({"split": split, **clean(row)}, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            data.write(b"\n")
+    return data.getvalue() or b"\n"
 
 
 def split_rows(content: bytes, split: str) -> list[dict]:
@@ -283,6 +288,7 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
     @router.post("/orgs/{org_id}/datasets", status_code=201, tags=["recipes"])
     def new_dataset(org_id: str, body: NewDataset, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin", "member")
+        session.close()
         if body.recipe_id not in RECIPES:
             raise AccountError("NOT_FOUND", "No such recipe.", 404)
         problems = row_problems(body.recipe_id, body.train, body.test)
