@@ -12,7 +12,7 @@ from ekido_platform.accounts import OrgMember
 from tests import test_customer_jobs as fixture
 
 ALLOWED = {"job_id", "state", "stage", "recipe_id", "recipe_title", "base_model", "steps_done", "total_steps", "moved_devices", "quality",
-           "model_ready", "timing", "payment"}
+           "model_ready", "serving", "serving_key", "timing", "payment"}
 DEVICE, JOB, SITE, timeline = fixture.DEVICE, fixture.JOB, fixture.SITE, fixture.timeline
 PATH = f"/v1/jobs/{JOB}/live"
 
@@ -21,6 +21,7 @@ class Live(unittest.TestCase):
     def setUp(self):
         base = fixture.CustomerJobs("test_signed_out_gets_401")
         base.setUp()
+        self.addCleanup(base.doCleanups)
         self.base, self.app, self.client = base, base.app, base.client
         self.app.state.live_interval = 0.02
         self.base.sign_in("asha@example.com")
@@ -47,7 +48,8 @@ class Live(unittest.TestCase):
         with self.connect() as socket:
             self.assertEqual(socket.receive_json()["job"]["stage"], "training")
             self.base.state, self.base.events = "SETTLED", timeline("PASS")
-            self.assertEqual(socket.receive_json()["job"]["stage"], "passed")
+            job = socket.receive_json()["job"]
+            self.assertEqual((job["stage"], job["serving"]), ("passed", "pending"))
             self.assertEqual(self.code(socket), 1000)
 
     def test_nothing_is_sent_again_while_nothing_changes(self):

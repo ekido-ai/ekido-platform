@@ -186,7 +186,12 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
         with Session(engine) as session:
             yield session
 
-    def principal(request: Request, session: Session = Depends(db)) -> Principal:
+    def principal(request: Request) -> Principal:
+        # Authentication must release its connection before a route calls an engine.
+        with Session(engine) as session:
+            return authenticate(request, session)
+
+    def authenticate(request: Request, session: Session) -> Principal:
         scheme, _, presented = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() == "bearer" and presented.startswith("ek_"):
             found = key_caller(session, presented)
