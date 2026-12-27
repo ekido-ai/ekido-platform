@@ -249,11 +249,12 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
     @router.post("/orgs/{org_id}/members", status_code=202)
     def invite(org_id: str, body: NewMember, who: Principal = Depends(signed_in), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin")
-        if body.role == "owner" and accounts.role_in(session, org_id, who.user_id) != "owner":
+        by_owner = accounts.role_in(session, org_id, who.user_id) == "owner"
+        if body.role == "owner" and not by_owner:
             raise AccountError("FORBIDDEN", "Only an owner can make someone an owner.", 403)
         # Check the email quota first, so a refused invite doesn't leave a member behind with no email sent.
         accounts.check_link_quota(session, body.email, purpose="invite")
-        user_id = accounts.add_member(session, org_id, body.email, body.role)
+        user_id = accounts.add_member(session, org_id, body.email, body.role, by_owner=by_owner)
         token = accounts.start_login(session, body.email, purpose="invite")
         invite = Invite(team=session.get(accounts.Org, org_id).name, inviter=accounts.inviter_label(session, who.user_id), role=body.role, site_url=site_url)
         sender.send_invite(accounts.normalise_email(body.email), f"{site_url.rstrip('/')}/login/verify?token={token}", invite)
