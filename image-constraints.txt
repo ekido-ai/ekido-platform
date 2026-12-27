@@ -76,7 +76,7 @@ psycopg-binary==3.3.6
 fpdf2==2.9.0
 fonttools==4.69.1
 pillow==13.0.0
-redis==6.4.0
+redis==8.2.1
 transformers==5.23.0
 peft==0.22.0
 accelerate==1.16.0
