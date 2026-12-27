@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
 from .payments import HELD, PaymentOrder
+from .request_id import forward_request_id
 
 # (method, path, JSON body) -> (status, parsed JSON); raises OSError when the Coordinator cannot be reached.
 CoordinatorPost = Callable[[str, str, dict | None], tuple[int, Any]]
@@ -62,6 +63,7 @@ def coordinator_poster(base_url: str, token: str, timeout: float = 20.0) -> Coor
         raw_body = isinstance(body, bytes)  # a dataset upload: the exact bytes, not JSON
         data = body if raw_body else (json.dumps(body).encode() if body is not None else b"")
         request = urllib.request.Request(base_url.rstrip("/") + path, method=method, data=data)
+        forward_request_id(request)
         request.add_header("Content-Type", "application/octet-stream" if raw_body else "application/json")
         if token:
             request.add_header("Authorization", f"Bearer {token}")

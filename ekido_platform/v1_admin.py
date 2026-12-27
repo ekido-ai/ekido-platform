@@ -26,6 +26,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from . import accounts
 from .accounts import AccountError, ApiKey, Org, OrgMember, Principal, UserEmail
 from .models import Base, utcnow
+from .request_id import forward_request_id
 
 # (status, parsed JSON body); raises OSError when the Coordinator can't be reached.
 CoordinatorCall = Callable[[str, str], tuple[int, Any]]
@@ -61,6 +62,7 @@ def coordinator_client(base_url: str, token: str, timeout: float = 10.0) -> Coor
 
     def call(method: str, path: str) -> tuple[int, Any]:
         request = urllib.request.Request(base_url.rstrip("/") + path, method=method, data=b"" if method == "POST" else None)
+        forward_request_id(request)
         if token:
             request.add_header("Authorization", f"Bearer {token}")
         try:

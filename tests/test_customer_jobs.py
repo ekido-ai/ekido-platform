@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timezone
 import re
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -96,6 +97,17 @@ class CustomerJobs(unittest.TestCase):
         models = self.client.get(f"/v1/orgs/{self.org}/models").json()
         self.assertEqual([m["model_id"] for m in models], [JOB])
         self.assert_no_device(models)
+
+    def test_download_passes_the_request_id_only_to_the_coordinator(self):
+        self.state, self.events = "SETTLED", timeline("PASS")
+        with patch("urllib.request.build_opener") as build:
+            opener = build.return_value.open
+            opener.return_value.__enter__.return_value.read.return_value = b"model"
+            response = self.client.get(f"/v1/models/{JOB}/download", headers={"X-Request-Id": "download-123"})
+        self.assertEqual(response.content, b"model")
+        request = opener.call_args.args[0]
+        self.assertEqual(request.get_header("X-request-id"), "download-123")
+        self.assertNotIn("X-request-id", request.headers)  # urllib copies these headers on redirects
 
     def test_a_refunded_job_says_so_and_has_no_model(self):
         self.state, self.events = "REFUNDED", timeline("FAIL")
