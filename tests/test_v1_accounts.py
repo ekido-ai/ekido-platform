@@ -71,6 +71,31 @@ class V1Accounts(unittest.TestCase):
         refused = self.client.post("/v1/orgs", json={"name": "x"}, headers={"origin": "https://evil.example"})
         self.assertEqual((refused.status_code, refused.json()["error"]), (403, "BAD_ORIGIN"))
 
+    def test_an_invite_cannot_take_an_owner_down(self):
+        """Inviting someone who is already in the team only changes their role, so an invite is also a way to demote."""
+        self.sign_in("owner@x.co")
+        org = self.client.post("/v1/orgs", json={"name": "Acme"}).json()["org_id"]
+
+        def invite(email, role):
+            answer = self.client.post(f"/v1/orgs/{org}/members", json={"email": email, "role": role})
+            return answer.status_code, answer.json().get("error")
+
+        def roles():
+            return {m["email"]: m["role"] for m in self.client.get(f"/v1/orgs/{org}").json()["members"]}
+
+        self.assertEqual(invite("owner@x.co", "member"), (409, "LAST_OWNER"))  # the only owner, by mistake
+        self.assertEqual(roles(), {"owner@x.co": "owner"})
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING"):
+            self.assertEqual(invite("admin@x.co", "admin")[0], 202)
+            self.assertEqual(invite("second@x.co", "owner")[0], 202)
+        self.sign_in("admin@x.co")
+        self.assertEqual(invite("second@x.co", "member"), (403, "FORBIDDEN"))  # an admin can't, even with an owner left
+        self.assertEqual(roles()["second@x.co"], "owner")
+        self.sign_in("owner@x.co")
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING"):
+            self.assertEqual(invite("second@x.co", "member")[0], 202)  # an owner can, while another owner is left
+        self.assertEqual(roles(), {"owner@x.co": "owner", "admin@x.co": "admin", "second@x.co": "member"})
+
     def test_members_and_roles(self):
         self.sign_in("owner@x.co")
         org = self.client.post("/v1/orgs", json={"name": "Shop"}).json()["org_id"]

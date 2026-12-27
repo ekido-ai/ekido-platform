@@ -278,11 +278,11 @@ def create_org(session: Session, user_id: str, name: str) -> Org:
     return org
 
 
-def add_member(session: Session, org_id: str, email: str, role: str) -> str:
+def add_member(session: Session, org_id: str, email: str, role: str, *, by_owner: bool = True) -> str:
     """Adds a person by email, creating their (unverified) account if needed. Returns their user id.
 
     A new member is pending (`joined_at` empty) until they next sign in; inviting someone already in the team only
-    changes their role."""
+    changes their role. An owner's role can be changed only by an owner, and never for the last one."""
     if role not in ROLES:
         raise AccountError("INVALID_ROLE", f"Role must be one of {', '.join(ROLES)}.", 422)
     email = normalise_email(email)
@@ -297,9 +297,20 @@ def add_member(session: Session, org_id: str, email: str, role: str) -> str:
     if existing is None:
         session.add(OrgMember(org_id=org_id, user_id=address.user_id, role=role))
     else:
+        if existing.role == "owner" and role != "owner":
+            if not by_owner:
+                raise AccountError("FORBIDDEN", "Only an owner can change an owner's role.", 403)
+            _keep_an_owner(session, org_id)
         existing.role = role
     session.commit()
     return address.user_id
+
+
+def _keep_an_owner(session: Session, org_id: str) -> None:
+    """Refuses when only one owner is left: nobody else could make a new one."""
+    owners = session.scalar(select(func.count()).select_from(OrgMember).where(OrgMember.org_id == org_id, OrgMember.role == "owner"))
+    if owners <= 1:
+        raise AccountError("LAST_OWNER", "A team needs at least one owner. Make someone else an owner first.", 409)
 
 
 def remove_member(session: Session, org_id: str, user_id: str) -> None:
@@ -307,9 +318,7 @@ def remove_member(session: Session, org_id: str, user_id: str) -> None:
     if member is None:
         raise AccountError("NOT_FOUND", "That person isn't in this team.", 404)
     if member.role == "owner":
-        owners = session.scalar(select(func.count()).select_from(OrgMember).where(OrgMember.org_id == org_id, OrgMember.role == "owner"))
-        if owners <= 1:
-            raise AccountError("LAST_OWNER", "A team needs at least one owner. Make someone else an owner first.", 409)
+        _keep_an_owner(session, org_id)
     session.delete(member)
     session.commit()
 
