@@ -1,16 +1,19 @@
 """Ticket C12: a customer sees their own job's progress and result, and never which devices trained it."""
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import re
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from ekido_platform.accounts import JobOwner
 from ekido_platform.main import Settings, create_app
-from ekido_platform.v1_customer_jobs import customer_view, job_timing
+from ekido_platform.v1_customer_jobs import Serving, customer_view, job_timing
 
 SITE = "https://ekido.example"
 JOB = "00000000-0000-4000-8000-0000000000aa"
@@ -37,7 +40,11 @@ def timeline(final_verdict=None):
 
 class CustomerJobs(unittest.TestCase):
     def setUp(self):
-        self.app = create_app(Settings(database_url="sqlite://", _env_file=None, email_sender="log", site_url=SITE, cors_origins=[SITE], session_cookie_secure=False))
+        folder = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.app = create_app(Settings(database_url="sqlite://", _env_file=None, email_sender="log", site_url=SITE, cors_origins=[SITE], session_cookie_secure=False,
+                                       inference_models_root=str(self.root), inference_allowed_engine_hosts="engine"))
         self.state = "RUNNING"
         self.events = timeline()
 
@@ -137,7 +144,100 @@ class CustomerJobs(unittest.TestCase):
     def test_the_view_is_an_allow_list(self):
         view = customer_view({"job_id": JOB, "state": "RUNNING", "spec": SPEC, "anything": DEVICE}, timeline(), None)
         self.assertEqual(set(view), {"job_id", "state", "stage", "recipe_id", "recipe_title", "base_model", "steps_done", "total_steps",
-                                     "moved_devices", "quality", "model_ready", "timing", "payment"})
+                                     "moved_devices", "quality", "model_ready", "serving", "serving_key", "timing", "payment"})
+        self.assertIsNone(view["serving"])
+
+    def manifest(self, **changes):
+        item = {"job_id": JOB, "engine_url": "http://engine:8765", "engine_model": "secret.bin", "mode": "live", **changes}
+        (self.root / f"{JOB}.json").write_text(json.dumps(item))
+
+    def test_waiting_for_a_manifest(self):
+        self.state = "SETTLED"
+        self.assertEqual(customer_view({"state": self.state}, [], None)["serving"], "unavailable")
+        now = datetime.now(timezone.utc)
+        for minutes, expected in [(None, "pending"), (59, "pending"), (60, "unavailable")]:
+            ts = (now - timedelta(minutes=minutes)).isoformat() if minutes else None
+            self.events = [{"type": "job.state_changed", "data": {"to": "SETTLED"}, "ts": ts}]
+            self.assertEqual(self.client.get(f"/v1/jobs/{JOB}").json()["serving"], expected)
+
+    @patch("http.client.HTTPConnection")
+    def test_only_a_valid_live_manifest_for_this_job_is_contacted(self, connect):
+        self.state = "SETTLED"
+        serving = Serving(str(self.root), "")
+        for trick in ("../outside", "..\\outside", "/absolute", "C:outside", "%2e%2e%2foutside", "job.json", "a" * 121):
+            self.assertEqual(serving.status(trick, None), ("unavailable", None))
+        (self.root / f"{JOB}.json").write_text("{")
+        self.assertEqual(self.client.get(f"/v1/jobs/{JOB}").json()["serving"], "unavailable")
+        for changes in ({"job_id": "other"}, {"mode": "other"}, {"engine_url": "http://evil:8765"}, {"engine_url": "http://192.0.2.1:80"}):
+            self.manifest(**changes)
+            self.assertEqual(self.client.get(f"/v1/jobs/{JOB}").json()["serving"], "unavailable")
+        self.manifest()
+        self.assertNotIn("serving", self.client.get(f"/v1/orgs/{self.org}/jobs").json()[0])
+        self.team("ravi@example.com", "Ravi Traders")
+        self.assertEqual(self.client.get(f"/v1/jobs/{JOB}").status_code, 404)
+        connect.assert_not_called()
+
+    @patch("http.client.HTTPConnection")
+    def test_a_model_published_in_test_mode_is_ready_for_test_keys(self, connect):
+        # The runbook publishes in test mode by default, and such a model refuses live keys.
+        self.manifest(mode="test")
+        self.state = "SETTLED"
+        connect.return_value.sock.recv.side_effect = [b"HTTP/1.1 200 OK\r\n"]
+        result = self.client.get(f"/v1/jobs/{JOB}").json()
+        self.assertEqual((result["serving"], result["serving_key"]), ("ready", "test"))
+
+    @patch("http.client.HTTPConnection")
+    def test_health_is_private_and_cached(self, connect):
+        self.manifest()
+        self.state = "SETTLED"
+        checked_out = set()
+        event.listen(self.app.state.engine, "checkout", lambda db, record, proxy: checked_out.add(record))
+        event.listen(self.app.state.engine, "checkin", lambda db, record: checked_out.discard(record))
+        connection = connect.return_value
+        connection.request.side_effect = lambda *args: self.assertFalse(checked_out)
+        connection.sock.recv.side_effect = [b"HTTP/1.1 2", b"00 OK\r\n"]
+        for _ in range(2):
+            result = self.client.get(f"/v1/jobs/{JOB}").json()
+            self.assertEqual((result["serving"], result["serving_key"]), ("ready", "live"))
+            for secret in ("engine", "8765", "secret.bin"):
+                self.assertNotIn(secret, json.dumps(result))
+        connect.assert_called_once_with("engine", 8765, timeout=1)
+        connection.request.assert_called_once_with("GET", "/health")
+        connection.close.assert_called_once()
+
+    @patch("ekido_platform.v1_customer_jobs._healthy", return_value=True)
+    @patch("ekido_platform.v1_customer_jobs.model_manifest")
+    def test_cache_is_bounded_and_per_job(self, manifest, healthy):
+        serving = Serving(str(self.root), "")
+        for i in range(257):
+            manifest.return_value = {"job_id": str(i), "engine_url": "http://127.0.0.1:8000", "mode": "live"}
+            self.assertEqual(serving.status(str(i), None), ("ready", "live"))
+        self.assertEqual(healthy.call_count, 257)
+        self.assertEqual(len(serving.cache), 256)
+        manifest.return_value["engine_url"] = "http://127.0.0.1:8001"
+        healthy.return_value = False
+        self.assertEqual(serving.status("256", None), ("unavailable", None))
+
+    @patch("http.client.HTTPConnection")
+    def test_slow_engine_and_redirect_are_unavailable(self, connect):
+        self.manifest()
+        serving = Serving(str(self.root), "engine")
+        connection = connect.return_value
+        connection.sock.recv.side_effect = TimeoutError("secret")
+        with patch("ekido_platform.v1_customer_jobs.time.monotonic", return_value=1) as clock:
+            self.assertEqual(serving.status(JOB, None), ("unavailable", None))
+            clock.return_value = 10
+            self.assertEqual(serving.status(JOB, None), ("unavailable", None))
+            connect.assert_called_once_with("engine", 8765, timeout=1)
+            clock.return_value = 11
+            connection.sock.recv.side_effect = None
+            connection.sock.recv.return_value = b"HTTP/1.1 302 Found\r\nLocation: http://evil\r\n"
+            self.assertEqual(serving.status(JOB, None), ("unavailable", None))
+            self.assertEqual(connect.call_count, 2)
+            clock.return_value = 21
+            connection.sock.recv.return_value = b"x" * 4096
+            self.assertEqual(serving.status(JOB, None), ("unavailable", None))
+            self.assertEqual(connection.sock.recv.call_count, 3)
 
 
     def test_timing_is_only_times_and_counts(self):

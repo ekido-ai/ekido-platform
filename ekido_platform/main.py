@@ -180,6 +180,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     app.state.coordinator_get = v1_admin.coordinator_client(settings.coordinator_url, settings.coordinator_token)  # tests replace this
     app.include_router(build_customer_jobs_router(engine, principal, lambda: app.state.coordinator_get,
                                                   lambda: (settings.coordinator_url, settings.coordinator_token),
+                                                  model_root=settings.inference_models_root, allowed_hosts=settings.inference_allowed_engine_hosts,
                                                   allowed_origins=settings.cors_origins, live_interval=lambda: getattr(app.state, "live_interval", 5.0)))
     from .v1_datasets import build_datasets_router
 

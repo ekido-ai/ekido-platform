@@ -10,12 +10,15 @@ A job is the team's if the Platform started it from the team's paid order (`job_
 from __future__ import annotations
 
 import asyncio
+import http.client
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
@@ -31,6 +34,7 @@ from . import accounts
 from .accounts import AccountError, JobOwner, Principal
 from .payments import PaymentOrder
 from .request_id import forward_request_id
+from .v1_inference_authority import allowed_engine_hosts, model_manifest
 
 CoordinatorCall = Callable[[str, str], tuple[int, Any]]
 MAX_MODEL_BYTES = 1024 * 1024 * 1024
@@ -105,14 +109,78 @@ def job_timing(job: dict, events: list[dict], now: datetime | None = None) -> di
     }
 
 
-def customer_view(job: dict, events: list[dict], order: PaymentOrder | None) -> dict[str, Any]:
+def _healthy(origin: str) -> bool:
+    """A direct request to a validated origin. No proxy, redirects or unbounded headers."""
+    url = urllib.parse.urlsplit(origin)
+    deadline = time.monotonic() + 1
+    try:
+        with closing(http.client.HTTPConnection(url.hostname, url.port, timeout=1)) as connection:
+            connection.request("GET", "/health")
+            # Only the status line matters. Bound both the bytes and the time spent on a slow reply.
+            reply = b""
+            while len(reply) < 4096 and (left := deadline - time.monotonic()) > 0:
+                connection.sock.settimeout(left)
+                chunk = connection.sock.recv(4096 - len(reply))
+                if not chunk:
+                    break
+                reply += chunk
+                if b"\r\n" in reply:
+                    fields = reply.split(b"\r\n", 1)[0].split()
+                    return len(fields) >= 2 and fields[0] in (b"HTTP/1.0", b"HTTP/1.1") and fields[1] == b"200"
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return False
+
+
+class Serving:
+    """Read the manifest each time, but remember a health answer for ten seconds."""
+
+    def __init__(self, model_root: str, allowed_hosts: str):
+        self.root = Path(model_root).resolve() if model_root else None
+        self.hosts = allowed_engine_hosts(allowed_hosts)
+        self.cache: dict[str, tuple[str, float, bool]] = {}
+        self.lock = threading.Lock()
+
+    def status(self, job_id: str, finished: datetime | None) -> tuple[str, str | None]:
+        """The state, and for a ready model the kind of API key it accepts (test or live)."""
+        if self.root is None:
+            return "unavailable", None
+        try:
+            item = model_manifest(self.root, job_id, self.hosts)
+        except FileNotFoundError:
+            if finished and datetime.now(timezone.utc) - finished >= timedelta(hours=1):
+                return "unavailable", None
+            return "pending", None
+        except (OSError, ValueError, RuntimeError):
+            return "unavailable", None
+        if item["job_id"] != job_id:
+            return "unavailable", None
+        origin, mode = item["engine_url"], item.get("mode", "live")
+        with self.lock:
+            cached = self.cache.get(job_id)
+            fresh = cached is not None and cached[0] == origin and cached[1] > time.monotonic()
+        if fresh:
+            return ("ready", mode) if cached[2] else ("unavailable", None)
+
+        healthy = _healthy(origin)
+        with self.lock:
+            if len(self.cache) >= 256 and job_id not in self.cache:
+                self.cache.pop(next(iter(self.cache)))
+            self.cache[job_id] = (origin, time.monotonic() + 10, healthy)
+        return ("ready", mode) if healthy else ("unavailable", None)
+
+
+def customer_view(job: dict, events: list[dict], order: PaymentOrder | None, *, serving: Serving | None = None) -> dict[str, Any]:
     """The allow-listed view of one job. Every value is computed here; nothing is passed through from the Coordinator."""
     spec = job.get("spec") if isinstance(job.get("spec"), dict) else {}
     state = str(job.get("state", ""))
     steps_done, recoveries, final = 0, 0, None
+    finished = None
     for event in events if isinstance(events, list) else []:
         kind, data = event.get("type"), event.get("data") if isinstance(event.get("data"), dict) else {}
-        if kind == "training.progress" and isinstance(data.get("step"), int):
+        if kind == "job.state_changed" and data.get("to") == "SETTLED":
+            finished = _when(event.get("ts")) or finished
+        elif kind == "training.progress" and isinstance(data.get("step"), int):
             steps_done = max(steps_done, data["step"])
         elif kind == "checkpoint.accepted" and isinstance(data.get("step"), int):
             steps_done = max(steps_done, data["step"])
@@ -128,10 +196,17 @@ def customer_view(job: dict, events: list[dict], order: PaymentOrder | None) -> 
         if final is not None:
             quality["score"] = round(float(final["accuracy"]), 4)
             quality["passed"] = str(final.get("verdict", "")).upper() in ("PASS", "ACCEPT", "ACCEPTED")
+    job_id = str(job.get("job_id", ""))
+    stage = STAGES.get(state, "starting")
+    status = key_mode = None
+    if stage == "passed":
+        status, key_mode = serving.status(job_id, finished) if serving else ("unavailable", None)
     return {
-        "job_id": str(job.get("job_id", "")),
+        "job_id": job_id,
         "state": state,
-        "stage": STAGES.get(state, "starting"),
+        "stage": stage,
+        "serving": status,
+        "serving_key": key_mode,
         "recipe_id": recipe.recipe_id if recipe else None,
         "recipe_title": recipe.title if recipe else None,
         "base_model": (spec.get("model") or {}).get("id") if isinstance(spec.get("model"), dict) else None,
@@ -147,15 +222,13 @@ def customer_view(job: dict, events: list[dict], order: PaymentOrder | None) -> 
 
 def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator: Callable[[], CoordinatorCall],
                                coordinator_url: Callable[[], tuple[str, str]], *, allowed_origins: list[str] | None = None,
-                               live_interval: Callable[[], float] = lambda: LIVE_INTERVAL) -> APIRouter:
+                               live_interval: Callable[[], float] = lambda: LIVE_INTERVAL,
+                               model_root: str = "", allowed_hosts: str = "") -> APIRouter:
     router = APIRouter(prefix="/v1")
+    serving = Serving(model_root, allowed_hosts)
     origins = set(allowed_origins or [])
     watching: dict[str, int] = {}
     watching_lock = threading.Lock()
-
-    def db():
-        with Session(engine) as session:
-            yield session
 
     def own(session: Session, who: Principal, job_id: str) -> JobOwner:
         owner = session.get(JobOwner, job_id)
@@ -175,29 +248,37 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             raise AccountError("UNAVAILABLE", "Training status isn't reachable right now. Try again in a minute.", 502)
         return body
 
-    def view(session: Session, job_id: str) -> dict[str, Any]:
+    def view(job_id: str, *, detail: bool = False) -> dict[str, Any]:
         quoted = urllib.parse.quote(job_id, safe="")
         job, events = read(f"/jobs/{quoted}"), read(f"/jobs/{quoted}/timeline")
-        order = session.scalar(select(PaymentOrder).where(PaymentOrder.job_id == job_id))
-        return customer_view(job if isinstance(job, dict) else {}, events if isinstance(events, list) else [], order)
+        with Session(engine) as session:
+            order = session.scalar(select(PaymentOrder).where(PaymentOrder.job_id == job_id))
+        job = job if isinstance(job, dict) else {}
+        result = customer_view(job, events if isinstance(events, list) else [], order,
+                               serving=serving if detail and job.get("job_id") == job_id else None)
+        if not detail:
+            del result["serving"], result["serving_key"]
+        return result
 
     @router.get("/orgs/{org_id}/jobs", tags=["jobs"])
-    def team_jobs(org_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> list[dict[str, Any]]:
-        accounts.require_role(session, who, org_id, "owner", "admin", "member")
-        ids = list(session.scalars(select(JobOwner.job_id).where(JobOwner.org_id == org_id).limit(50)))
+    def team_jobs(org_id: str, who: Principal = Depends(principal)) -> list[dict[str, Any]]:
+        with Session(engine) as session:
+            accounts.require_role(session, who, org_id, "owner", "admin", "member")
+            ids = list(session.scalars(select(JobOwner.job_id).where(JobOwner.org_id == org_id).limit(50)))
         out = []
         for job_id in ids:
             try:
-                out.append(view(session, job_id))
+                out.append(view(job_id))
             except AccountError as exc:
                 if exc.status != 404:
                     raise
         return out
 
     @router.get("/jobs/{job_id}", tags=["jobs"])
-    def one_job(job_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
-        own(session, who, job_id)
-        return view(session, job_id)
+    def one_job(job_id: str, who: Principal = Depends(principal)) -> dict[str, Any]:
+        with Session(engine) as session:
+            own(session, who, job_id)
+        return view(job_id, detail=True)
 
     def watcher(token: str | None, job_id: str) -> str:
         """The signed-in person, if they may see this job right now. Raises AccountError otherwise."""
@@ -207,10 +288,6 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
                 raise AccountError("SIGN_IN_REQUIRED", "Sign in.", 401)
             own(session, Principal(via="session", user_id=user_id), job_id)
             return user_id
-
-    def look(job_id: str) -> dict[str, Any]:
-        with Session(engine) as session:
-            return view(session, job_id)
 
     def close_code(exc: AccountError) -> int:
         return CLOSE_SIGN_IN if exc.status == 401 else CLOSE_NOT_FOUND  # another team's job looks missing here too
@@ -259,7 +336,7 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
                     await socket.close(close_code(exc))
                     return
                 try:
-                    message = {"type": "job", "job": await run_in_threadpool(look, job_id)}
+                    message = {"type": "job", "job": await run_in_threadpool(view, job_id, detail=True)}
                 except AccountError as exc:
                     if exc.status == 404:
                         await socket.close(CLOSE_NOT_FOUND)
@@ -282,18 +359,19 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
                     del watching[user_id]
 
     @router.get("/orgs/{org_id}/models", tags=["models"])
-    def team_models(org_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> list[dict[str, Any]]:
+    def team_models(org_id: str, who: Principal = Depends(principal)) -> list[dict[str, Any]]:
         """A model is a job whose final model passed its check. Its id is the job's id."""
-        return [{"model_id": j["job_id"], **j} for j in team_jobs(org_id, who, session) if j["model_ready"]]
+        return [{"model_id": j["job_id"], **j} for j in team_jobs(org_id, who) if j["model_ready"]]
 
     @router.get("/models/{model_id}/download", tags=["models"])
-    def download(model_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> Response:
+    def download(model_id: str, who: Principal = Depends(principal)) -> Response:
         """The trained model as a zip (weights, manifest and a script to try it), only once it has passed."""
-        own(session, who, model_id)
-        if not view(session, model_id)["model_ready"]:
+        with Session(engine) as session:
+            job_id = own(session, who, model_id).job_id  # the stored id, never the text from the address
+        if not view(job_id)["model_ready"]:
             raise AccountError("NOT_READY", "This model hasn't passed its check yet, so there's nothing to download.", 409)
         base, token = coordinator_url()
-        request = urllib.request.Request(base.rstrip("/") + f"/jobs/{urllib.parse.quote(model_id, safe='')}/model")
+        request = urllib.request.Request(base.rstrip("/") + f"/jobs/{urllib.parse.quote(job_id, safe='')}/model")
         forward_request_id(request)
         if token:
             request.add_header("Authorization", f"Bearer {token}")
@@ -306,7 +384,7 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             raise AccountError("UNAVAILABLE", "The model file isn't reachable right now. Try again in a minute.", 503) from None
         if len(data) > MAX_MODEL_BYTES:
             raise AccountError("TOO_LARGE", "This model is too large to download here.", 502)
-        name = f"ekido-model-{model_id[:8]}.zip"
+        name = f"ekido-model-{job_id[:8]}.zip"
         return Response(data, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
 
     return router
