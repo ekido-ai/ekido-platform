@@ -188,6 +188,39 @@ class Workload(Base):
 
 
 class StaleClaims(Base):
+    def test_an_expired_claim_cannot_activate_after_a_retry(self):
+        self.check_lost_claim("/jobs")
+
+    def test_an_expired_claim_cannot_overwrite_a_retry_after_activation(self):
+        self.check_lost_claim("/jobs/job-1/activate")
+
+    def check_lost_claim(self, pause):
+        org = self.org()
+        order_id, _ = self.order(org)
+        winner = "retry-" + order_id[:8]
+        self.coordinator.calls.clear()
+
+        def delayed(method, path, body):
+            reply = self.coordinator(method, path, body)
+            if path == pause:
+                # The other request reclaimed the stale marker and committed first.
+                with Session(self.engine) as s:
+                    s.get(PaymentOrder, order_id).job_id = winner
+                    s.add(JobOwner(job_id=winner, org_id=org))
+                    s.commit()
+            return reply
+
+        self.app.state.coordinator_post = delayed
+        response = self.start("asha@example.com", org, order_id)
+        self.assertEqual(self.order_row(order_id), winner)
+        self.assertEqual((response.status_code, response.json()["error"]), (409, "ALREADY_STARTED"))
+        paths = [call[1] for call in self.coordinator.calls]
+        self.assertEqual(paths[-1], "/jobs/job-1/cancel")
+        if pause == "/jobs":
+            self.assertNotIn("/jobs/job-1/activate", paths)
+        with Session(self.engine) as s:
+            self.assertIsNone(s.scalar(select(JobOwner).where(JobOwner.job_id == "job-1")))
+
     def test_a_claim_left_by_a_crashed_request_is_released_after_ten_minutes_and_not_before(self):
         from ekido_platform import v1_jobs
         import time
