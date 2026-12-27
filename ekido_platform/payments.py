@@ -32,7 +32,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Integer, String, UniqueConstraint, select
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Integer, String, UniqueConstraint, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from ekido_core.quotes import QuoteError, verify_quote
@@ -256,18 +258,31 @@ class RazorpayRail:
             return "duplicate"
         if session.get(WebhookEvent, key) is not None:
             return "duplicate"
-        entity = (((body.get("payload") or {}).get("payment") or {}).get("entity")) or {}
-        if event == "payment.captured":
-            outcome = self._on_captured(session, entity)
-        elif event == "payment.failed":
-            outcome = self._on_failed(session, entity)
-        elif event.startswith("subscription."):
-            sub = (((body.get("payload") or {}).get("subscription") or {}).get("entity")) or {}
-            outcome = self.on_subscription_event(session, sub.get("id")) if self.on_subscription_event and sub.get("id") else "ignored"
-        else:
-            outcome = "ignored"
-        session.add(WebhookEvent(event_id=key, event=event[:60], outcome=outcome[:40]))
-        session.commit()
+        # Claim the event row before running any handler (on_subscription_event commits inside).
+        # ON CONFLICT DO NOTHING serializes concurrent deliveries on the PK without catching
+        # IntegrityError (and avoids pysqlite's RELEASE SAVEPOINT autocommit on SQLite).
+        insert_fn = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+        claim = insert_fn(WebhookEvent).values(event_id=key, received_at=utcnow(), event=event[:60], outcome="processing").on_conflict_do_nothing(index_elements=["event_id"])
+        with session.no_autoflush:
+            claimed = session.execute(claim).rowcount == 1
+        if not claimed:
+            return "duplicate"
+        try:
+            entity = (((body.get("payload") or {}).get("payment") or {}).get("entity")) or {}
+            if event == "payment.captured":
+                outcome = self._on_captured(session, entity)
+            elif event == "payment.failed":
+                outcome = self._on_failed(session, entity)
+            elif event.startswith("subscription."):
+                sub = (((body.get("payload") or {}).get("subscription") or {}).get("entity")) or {}
+                outcome = self.on_subscription_event(session, sub.get("id")) if self.on_subscription_event and sub.get("id") else "ignored"
+            else:
+                outcome = "ignored"
+            session.execute(update(WebhookEvent).where(WebhookEvent.event_id == key).values(outcome=outcome[:40]))
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
         if self.cache is not None:
             self.cache.webhook_done(key)
         return outcome
