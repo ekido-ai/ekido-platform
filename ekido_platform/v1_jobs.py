@@ -1,8 +1,8 @@
 """`POST /v1/orgs/{org_id}/jobs`: start a training job from a paid order (tickets C7 and A14, tag jobs).
 
-The customer has paid (the order is HELD). This route checks that the order is theirs, is paid and has no job yet, claims it so
-two requests cannot both start one, asks the Coordinator to create and start the job, records that this team owns the job and
-links the order to it. When the job ends the Coordinator settles or refunds the order (ekido-coordinator fiat_settlement).
+The customer has paid (the order is HELD). This route checks that the order is theirs and claims it before creating a job.
+If activation is uncertain, the order and team stay linked to the job. A retry can activate the same job if it is still OPEN.
+When the job ends the Coordinator settles or refunds the order (ekido-coordinator fiat_settlement).
 
 The job's budget is the order's provider budget in rupees (paise / 100); the Coordinator only uses it as a ceiling and to
 weigh providers against each other. If the Coordinator refuses, the claim is released and nothing is recorded, so the customer
@@ -24,6 +24,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
+
+from ekido_core.job_states import JobState
 
 from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
@@ -139,6 +141,62 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
         session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id, PaymentOrder.job_id == claim).values(job_id=None))
         session.commit()
 
+    def state_of(job_id: str) -> tuple[int | None, JobState | None]:
+        try:
+            status, job = coordinator("GET", f"/jobs/{job_id}", None)
+            if status == 200 and isinstance(job, dict):
+                return status, JobState(job.get("state"))
+            return status, None
+        except (OSError, ValueError):
+            return None, None
+
+    def uncertain() -> AccountError:
+        return AccountError("UNAVAILABLE", "Your job may still be starting. Please try again.", 503)
+
+    def ask_to_start(job_id: str) -> tuple[int | None, Any]:
+        try:
+            return coordinator("POST", f"/jobs/{job_id}/activate", None)
+        except OSError:
+            return None, None
+
+    def refusal(status: int, answer: Any) -> AccountError:
+        return AccountError("JOB_REFUSED", "The job could not be started: " + _reason(answer), 422 if status in (400, 409, 422) else 502)
+
+    def activate_new(session: Session, order_id: str, job_id: str, claim: str) -> dict | None:
+        """Start a job just made for this order. None if nobody can say whether it started: it must then stay linked to the order, or
+        the customer's retry would start a second one."""
+        status, started = ask_to_start(job_id)
+        if status == 200:
+            return started or {}
+        if not cancel_quietly(coordinator, job_id) and (status is None or status >= 500):
+            _, state = state_of(job_id)
+            if state is None or state == JobState.OPEN:
+                return None
+            if state != JobState.CANCELLED:
+                return {"state": state}
+        release(session, order_id, claim)
+        if status is None:
+            raise AccountError("UNAVAILABLE", "The training service is not reachable. Please try again.", 503)
+        raise refusal(status, started)
+
+    def activate_linked(job_id: str) -> dict:
+        """Start the job an order already has. Never cancels it or frees the order: a cancelled job's order is refunded, and a new job
+        must not start from an order that is about to be. A job that never starts is refunded at its deadline."""
+        status, state = state_of(job_id)
+        if state is None and status != 404:
+            raise uncertain()
+        if state != JobState.OPEN:
+            raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
+        status, started = ask_to_start(job_id)
+        if status == 200:
+            return started or {}
+        if status is not None and status < 500:
+            raise refusal(status, started)
+        _, state = state_of(job_id)
+        if state in (None, JobState.OPEN, JobState.CANCELLED):
+            raise uncertain()
+        return {"state": state}
+
     @router.post("/orgs/{org_id}/jobs", status_code=201)
     def start_job(org_id: str, body: StartJob, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin")
@@ -155,6 +213,10 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
             raise AccountError("NOT_FOUND", "No such order.", 404)
         if order.status != HELD:
             raise AccountError("NOT_PAID", f"This order is {order.status}, so no job can start from it.", 402 if body.quote_id else 409)
+        if order.job_id and not order.job_id.startswith("claim-"):
+            order_id, job_id = order.id, order.job_id
+            session.rollback()
+            return {"job_id": job_id, "order_id": order_id, "state": activate_linked(job_id).get("state")}
         if is_stale_claim(order.job_id):  # a request that died after claiming left this behind; let the customer try again
             release(session, order.id, order.job_id)
         dataset_blob: tuple[str, bytes] | None = None
@@ -183,7 +245,6 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
             raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
         budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
         session.rollback()  # Reading the budget after commit opened a new transaction.
-        job_id = None
         try:
             if dataset_blob is not None:
                 # The providers fetch the rows by hash from the Coordinator's store; it re-checks the hash on write.
@@ -201,18 +262,13 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
             if current is None:
                 cancel_quietly(coordinator, job_id)
                 raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
-            status, started = coordinator("POST", f"/jobs/{job_id}/activate", None)
-            if status != 200:
-                coordinator("POST", f"/jobs/{job_id}/cancel", None)  # best effort: do not leave a job that was never paid for to start later
-                raise AccountError("JOB_REFUSED", "The job could not be started: " + _reason(started), 422 if status in (400, 409, 422) else 502)
         except OSError:
-            if job_id is not None:  # activation timed out: cancel it, or it could start later beside the customer's retry
-                cancel_quietly(coordinator, job_id)
-            release(session, order.id, claim)
+            release(session, order_id, claim)
             raise AccountError("UNAVAILABLE", "The training service is not reachable. Nothing was charged again; try again.", 503) from None
         except AccountError:
-            release(session, order.id, claim)
+            release(session, order_id, claim)
             raise
+        started = activate_new(session, order_id, job_id, claim)
         linked = session.execute(update(PaymentOrder).where(*owns_claim).values(job_id=job_id))
         if linked.rowcount != 1:  # the claim changed during activation
             session.rollback()
@@ -220,17 +276,20 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
             raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
         session.add(JobOwner(job_id=job_id, org_id=org_id))
         session.commit()
-        return {"job_id": job_id, "order_id": order.id, "state": (started or {}).get("state")}
+        if started is None:
+            raise uncertain()
+        return {"job_id": job_id, "order_id": order_id, "state": started.get("state")}
 
     return router
 
 
-def cancel_quietly(post: CoordinatorPost, job_id: str) -> None:
-    """Best effort: the Coordinator may be the thing that is unreachable."""
+def cancel_quietly(post: CoordinatorPost, job_id: str) -> bool:
+    """Best effort: the Coordinator may be the thing that is unreachable. True only if it confirmed."""
     try:
-        post("POST", f"/jobs/{job_id}/cancel", None)
+        status, _ = post("POST", f"/jobs/{job_id}/cancel", None)
+        return status == 200
     except OSError:
-        pass
+        return False
 
 
 def create_paid_job(post: Callable, body: dict) -> tuple[int, Any]:
