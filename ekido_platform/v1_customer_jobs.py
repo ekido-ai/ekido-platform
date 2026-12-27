@@ -30,6 +30,7 @@ from ekido_core.recipes import RECIPES
 from . import accounts
 from .accounts import AccountError, JobOwner, Principal
 from .payments import PaymentOrder
+from .request_id import forward_request_id
 
 CoordinatorCall = Callable[[str, str], tuple[int, Any]]
 MAX_MODEL_BYTES = 1024 * 1024 * 1024
@@ -293,6 +294,7 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             raise AccountError("NOT_READY", "This model hasn't passed its check yet, so there's nothing to download.", 409)
         base, token = coordinator_url()
         request = urllib.request.Request(base.rstrip("/") + f"/jobs/{urllib.parse.quote(model_id, safe='')}/model")
+        forward_request_id(request)
         if token:
             request.add_header("Authorization", f"Bearer {token}")
         try:

@@ -21,6 +21,7 @@ from sqlalchemy.pool import StaticPool
 from .accounts import AccountError
 from .data_lock import make_wrapper
 from .models import Base
+from .request_id import RequestApp
 from .trusted_proxies import parse_proxies
 from .v1_accounts import LogEmail, NoEmail, SesEmail, SmtpEmail, build_router, error
 
@@ -108,7 +109,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     if engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
 
-    app = FastAPI(title="Ekido Platform API", version="0.1.0")
+    app = RequestApp(title="Ekido Platform API", version="0.1.0")
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"], allow_credentials=True)
     app.state.engine = engine
     app.state.settings = settings
