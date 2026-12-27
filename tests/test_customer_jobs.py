@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 
 from ekido_platform.accounts import JobOwner
 from ekido_platform.main import Settings, create_app
-from ekido_platform.v1_customer_jobs import Serving, customer_view, job_timing
+from ekido_platform.payments import PaymentOrder
+from ekido_platform.v1_customer_jobs import LISTED, Serving, customer_view, job_timing
 
 SITE = "https://ekido.example"
 JOB = "00000000-0000-4000-8000-0000000000aa"
@@ -105,6 +106,32 @@ class CustomerJobs(unittest.TestCase):
         self.assertEqual([m["model_id"] for m in models], [JOB])
         self.assert_no_device(models)
 
+    def order(self, job_id, day):
+        with Session(self.app.state.engine) as session:
+            session.add(PaymentOrder(org_id=self.org, quote_id=job_id, terms_hash="t", amount_paise=1, gateway_order_id=f"order_{job_id}", job_id=job_id,
+                                     quote={}, created_at=datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(days=day)))
+            session.add(JobOwner(job_id=job_id, org_id=self.org))
+            session.commit()
+
+    def test_lists_are_newest_first_and_refunded_jobs_do_not_hide_an_older_model(self):
+        states = {"model-old": "SETTLED", "model-new": "SETTLED", **{f"refund-{n:02d}": "REFUNDED" for n in range(LISTED + 5)}}
+        self.app.state.coordinator_get = lambda method, path: (200, []) if path.endswith("/timeline") else (
+            (200, {"job_id": path[6:], "state": states[path[6:]], "spec": SPEC}) if path[6:] in states else (404, {}))
+        self.order("model-old", 0)
+        for n in range(LISTED + 5):
+            self.order(f"refund-{n:02d}", 1 + n / 100)
+        self.order("model-new", 2)
+        models = self.client.get(f"/v1/orgs/{self.org}/models").json()
+        self.assertEqual([m["model_id"] for m in models], ["model-new", "model-old"])
+        jobs = [j["job_id"] for j in self.client.get(f"/v1/orgs/{self.org}/jobs").json()]
+        self.assertEqual((len(jobs), jobs[:2]), (LISTED, ["model-new", f"refund-{LISTED + 4:02d}"]))
+
+    def test_a_model_says_when_it_finished(self):
+        self.state, self.events = "SETTLED", timeline("PASS") + [{"type": "job.state_changed", "data": {"to": "SETTLED"}, "ts": "2026-12-05T10:00:00+00:00"}]
+        self.assertEqual(self.client.get(f"/v1/orgs/{self.org}/models").json()[0]["finished_at"], "2026-12-05T10:00:00+00:00")
+        self.state, self.events = "RUNNING", timeline()
+        self.assertIsNone(self.client.get(f"/v1/jobs/{JOB}").json()["finished_at"])
+
     def test_download_passes_the_request_id_only_to_the_coordinator(self):
         self.state, self.events = "SETTLED", timeline("PASS")
         with patch("urllib.request.build_opener") as build:
@@ -144,7 +171,7 @@ class CustomerJobs(unittest.TestCase):
     def test_the_view_is_an_allow_list(self):
         view = customer_view({"job_id": JOB, "state": "RUNNING", "spec": SPEC, "anything": DEVICE}, timeline(), None)
         self.assertEqual(set(view), {"job_id", "state", "stage", "recipe_id", "recipe_title", "base_model", "steps_done", "total_steps",
-                                     "moved_devices", "quality", "model_ready", "serving", "serving_key", "timing", "payment"})
+                                     "moved_devices", "finished_at", "quality", "model_ready", "serving", "serving_key", "timing", "payment"})
         self.assertIsNone(view["serving"])
 
     def manifest(self, **changes):

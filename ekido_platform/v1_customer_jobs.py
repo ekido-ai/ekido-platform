@@ -18,8 +18,9 @@ import urllib.parse
 import urllib.request
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
@@ -50,6 +51,8 @@ DONE_STAGES = {"passed", "refunded", "cancelled"}
 # The live stream (ticket #156). The close codes tell the page whether trying again makes sense.
 LIVE_INTERVAL = 5.0  # seconds between looks at the Coordinator, the same as the page's old polling
 LIVE_MAX_SECONDS = 1800  # then closed; the page connects again, which checks the sign-in again from the start
+LISTED = 50  # jobs or models in one answer, the newest
+LOOKED_AT = 200  # a team's newest jobs searched for models: refunded ones among them must not hide an older model
 LIVE_PER_PERSON = 5
 CLOSE_DONE, CLOSE_BAD_ORIGIN, CLOSE_SIGN_IN, CLOSE_NOT_FOUND, CLOSE_TOO_MANY = 1000, 1008, 4401, 4404, 4429
 SESSION_COOKIE = "ekido_session"
@@ -215,6 +218,7 @@ def customer_view(job: dict, events: list[dict], order: PaymentOrder | None, *, 
         "moved_devices": recoveries,  # how many times the work moved to another device; never which ones
         "quality": quality,
         "model_ready": state in MODEL_READY,
+        "finished_at": finished.isoformat() if finished else None,  # when it was paid out as passed
         "timing": job_timing(job, events),
         "payment": {"order_id": order.id, "status": order.status, "amount_paise": order.amount_paise} if order else None,
     }
@@ -260,19 +264,23 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             del result["serving"], result["serving_key"]
         return result
 
-    @router.get("/orgs/{org_id}/jobs", tags=["jobs"])
-    def team_jobs(org_id: str, who: Principal = Depends(principal)) -> list[dict[str, Any]]:
+    def newest(org_id: str, who: Principal, look_at: int) -> Iterator[dict[str, Any]]:
+        """The team's jobs, the last ordered first. One the Coordinator no longer has is left out."""
         with Session(engine) as session:
             accounts.require_role(session, who, org_id, "owner", "admin", "member")
-            ids = list(session.scalars(select(JobOwner.job_id).where(JobOwner.org_id == org_id).limit(50)))
-        out = []
+            ids = list(session.scalars(
+                select(JobOwner.job_id).outerjoin(PaymentOrder, PaymentOrder.job_id == JobOwner.job_id).where(JobOwner.org_id == org_id)
+                .order_by(PaymentOrder.created_at.desc().nulls_last(), JobOwner.job_id).limit(look_at)))
         for job_id in ids:
             try:
-                out.append(view(job_id))
+                yield view(job_id)
             except AccountError as exc:
                 if exc.status != 404:
                     raise
-        return out
+
+    @router.get("/orgs/{org_id}/jobs", tags=["jobs"])
+    def team_jobs(org_id: str, who: Principal = Depends(principal)) -> list[dict[str, Any]]:
+        return list(newest(org_id, who, LISTED))
 
     @router.get("/jobs/{job_id}", tags=["jobs"])
     def one_job(job_id: str, who: Principal = Depends(principal)) -> dict[str, Any]:
@@ -361,7 +369,8 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
     @router.get("/orgs/{org_id}/models", tags=["models"])
     def team_models(org_id: str, who: Principal = Depends(principal)) -> list[dict[str, Any]]:
         """A model is a job whose final model passed its check. Its id is the job's id."""
-        return [{"model_id": j["job_id"], **j} for j in team_jobs(org_id, who) if j["model_ready"]]
+        models = ({"model_id": j["job_id"], **j} for j in newest(org_id, who, LOOKED_AT) if j["model_ready"])
+        return list(islice(models, LISTED))
 
     @router.get("/models/{model_id}/download", tags=["models"])
     def download(model_id: str, who: Principal = Depends(principal)) -> Response:
