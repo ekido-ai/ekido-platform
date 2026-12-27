@@ -20,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from .accounts import AccountError
 from .models import Base
+from .trusted_proxies import parse_proxies
 from .v1_accounts import LogEmail, NoEmail, SesEmail, SmtpEmail, build_router, error
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,8 @@ log = logging.getLogger(__name__)
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    trusted_proxies: str = ""
 
     database_url: str = "sqlite://"
     # Where sign-in links point, and how they're sent: "none", "log" (development only), "ses" or "smtp".
@@ -44,6 +47,7 @@ class Settings(BaseSettings):
     # The Coordinator, reached over localhost. Its operator token is only needed when the two run on different hosts.
     coordinator_url: str = "http://127.0.0.1:8003"
     coordinator_token: str = ""
+    inference_allowed_engine_hosts: str = ""
     inference_models_root: str = ""
     inference_internal_token: str = ""
     inference_rate_per_minute: int = 60
@@ -89,6 +93,7 @@ def create_engine_for(database_url: str) -> Engine:
 
 def create_app(settings: Settings | None = None, engine: Engine | None = None, *, assistant_transport=None) -> FastAPI:
     settings = settings or Settings()
+    proxies = parse_proxies(settings.trusted_proxies)
     engine = engine or create_engine_for(settings.database_url)
     # SQLite (tests): create the tables. Postgres: the schema belongs to the migrations in apps/platform/alembic,
     # which the service unit runs before it starts.
@@ -117,7 +122,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
 
     from .v1_inference_authority import build_inference_authority
     app.include_router(build_inference_authority(engine, settings.inference_models_root,
-                                                  settings.inference_internal_token, settings.inference_rate_per_minute))
+                                                  settings.inference_internal_token, settings.inference_rate_per_minute,
+                                                  settings.inference_allowed_engine_hosts))
     from .v1_savings import build_savings_router
     app.include_router(build_savings_router(engine, principal, settings.savings_evidence_root))
     app.include_router(v1_admin.build_admin_router(engine, principal, settings.admin_emails,
@@ -171,7 +177,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     from .v1_datasets import build_datasets_router
 
     # Ticket C9: recipes, datasets, quotes and orders. The rail and key id are read per request (tests set the rail).
-    app.include_router(build_datasets_router(engine, principal, payment_rail=lambda: getattr(app.state, "payment_rail", None),
+    app.include_router(build_datasets_router(engine, principal, proxies=proxies, payment_rail=lambda: getattr(app.state, "payment_rail", None),
                                              razorpay_key_id=lambda: settings.razorpay_key_id if getattr(app.state, "payment_rail", None) else ""))
 
     app.include_router(build_invoices_router(engine, principal, seller=Party(settings.seller_name, (), settings.seller_gstin or None), test_mode=settings.invoice_test_mode))

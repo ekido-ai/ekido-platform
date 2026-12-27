@@ -28,6 +28,9 @@ python -m uvicorn ekido_platform.main:create_app --factory --port 8010
 Open [health](http://localhost:8010/healthz). The default database is in-memory
 SQLite. Restarting clears it. This starts the API without a model engine.
 
+- `TRUSTED_PROXIES` accepts comma-separated IPv4 or IPv6 addresses or CIDRs (no /0) for forwarded client limits only. Empty keeps the existing loopback rules.
+- `INFERENCE_ALLOWED_ENGINE_HOSTS` accepts comma-separated exact lowercase DNS names for manifest engines (no ports or wildcards). Empty allows only numeric loopback.
+
 ## Test
 
 Stop the server and run in the same shell.

@@ -38,6 +38,7 @@ from ekido_core.recipes import RECIPES, eval_set_hash, eval_version_document, qu
 from . import accounts
 from .accounts import AccountError, Principal
 from .models import Base, Timestamped, utcnow
+from .trusted_proxies import Networks, proxy_client
 
 MAX_TRAIN_ROWS, MIN_TEST_ROWS, MAX_TEST_ROWS = 20_000, 20, 5_000
 MAX_CELL_CHARS = 8_000
@@ -111,15 +112,16 @@ def bucket_of(address: str) -> str:
     return str(ip)
 
 
-def client_address(request: Request) -> str:
-    """The caller's address, as a limit bucket. The Platform listens on loopback behind Caddy, which sets X-Forwarded-For to the real
-    address, so the header is believed only when the connection itself comes from loopback; a direct caller cannot choose its own bucket."""
+def client_address(request: Request, proxies: Networks = ()) -> str:
+    """The caller's limit bucket. Local Caddy appends the client address last."""
     peer = request.client.host if request.client else "unknown"
     if peer in ("127.0.0.1", "::1"):
         forwarded = request.headers.get("x-forwarded-for", "")
         last = forwarded.split(",")[-1].strip()
         if last:
             return bucket_of(last)
+    elif proxies:
+        peer = proxy_client(peer, request.headers.raw, proxies)
     return bucket_of(peer)
 
 
@@ -245,7 +247,7 @@ def recipe_job(quote: dict, dataset: Dataset) -> tuple[dict, dict]:
 
 
 def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Callable[[], Any] = lambda: None,
-                          razorpay_key_id: Callable[[], str] = lambda: "") -> APIRouter:
+                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = ()) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -271,7 +273,7 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
         and the real price is the quote made after the examples are uploaded."""
         if recipe_id not in RECIPES:
             raise AccountError("NOT_FOUND", "No such recipe.", 404)
-        if not estimate_limiter.allow(client_address(request)):
+        if not estimate_limiter.allow(client_address(request, proxies)):
             raise AccountError("RATE_LIMITED", "Too many price estimates. Try again in a few minutes.", 429)
         try:
             return estimate_view(recipe_id, train_rows, test_rows, distill)

@@ -1,6 +1,6 @@
 """Internal, fail-closed identity and usage authority for the inference router.
 
-Only an operator-managed model manifest maps a model to a job and a loopback engine.
+Only an operator-managed model manifest maps a model to a job and an approved engine.
 The shared internal token must be secret and the service must stay on a private host.
 """
 from __future__ import annotations
@@ -54,7 +54,19 @@ class FinishBatch(BaseModel):
     items: list[BatchUsageItem] = Field(min_length=1, max_length=32)
 
 
-def model_manifest(root: Path, model_id: str) -> dict:
+def allowed_engine_hosts(value: str) -> frozenset[str]:
+    if not value:
+        return frozenset()
+    hosts = frozenset(entry.strip() for entry in value.split(","))
+    for host in hosts:
+        labels = host.split(".")
+        if (len(host) > 253 or re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]) or
+                any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
+            raise ValueError(f"Invalid INFERENCE_ALLOWED_ENGINE_HOSTS entry {host!r}")
+    return hosts
+
+
+def model_manifest(root: Path, model_id: str, allowed_hosts: frozenset[str] = frozenset()) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", model_id):
         raise ValueError("invalid model id")
     target = (root / f"{model_id}.json").resolve()
@@ -71,6 +83,11 @@ def model_manifest(root: Path, model_id: str) -> dict:
     if item.get("mode", "live") not in ("test", "live"):
         raise ValueError("invalid model mode")
     url = urlsplit(item["engine_url"])
+    # urlsplit lowercases hostnames and strips controls. Match named origins before normalization.
+    if url.hostname in allowed_hosts:
+        if url.port is None or not re.fullmatch(rf"http://{re.escape(url.hostname)}:[0-9]+/?", item["engine_url"]):
+            raise ValueError("invalid engine origin")
+        return item
     if (url.scheme != "http" or url.username is not None or url.password is not None or
             url.path not in ("", "/") or url.query or url.fragment or url.port is None or
             not ipaddress.ip_address(url.hostname or "").is_loopback):
@@ -78,7 +95,9 @@ def model_manifest(root: Path, model_id: str) -> dict:
     return item
 
 
-def build_inference_authority(engine: Engine, model_root: str, internal_token: str, rate: int) -> APIRouter:
+def build_inference_authority(engine: Engine, model_root: str, internal_token: str, rate: int,
+                              allowed_hosts: str = "") -> APIRouter:
+    hosts = allowed_engine_hosts(allowed_hosts)
     router = APIRouter(prefix="/internal/inference")
     root = Path(model_root).resolve() if model_root else None
 
@@ -102,7 +121,7 @@ def build_inference_authority(engine: Engine, model_root: str, internal_token: s
                 if path.suffix != ".json":
                     continue
                 try:
-                    item = model_manifest(root, path.stem)
+                    item = model_manifest(root, path.stem, hosts)
                 except (ValueError, OSError, UnicodeError, json.JSONDecodeError):
                     continue
                 if session.get(JobOwner, item["job_id"]) is not None:
@@ -124,7 +143,7 @@ def build_inference_authority(engine: Engine, model_root: str, internal_token: s
             if "models.predict" not in key.scopes:
                 raise AccountError("FORBIDDEN", "API key needs models.predict.", 403)
             try:
-                manifest = model_manifest(root, body.model_id)
+                manifest = model_manifest(root, body.model_id, hosts)
             except (ValueError, OSError, UnicodeError, json.JSONDecodeError):
                 raise AccountError("NOT_FOUND", "No such model.", 404) from None
             owner = session.get(JobOwner, manifest["job_id"])
