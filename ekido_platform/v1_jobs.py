@@ -176,7 +176,8 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
         if problems:
             raise AccountError("WORKLOAD_MISMATCH", "This is not what was paid for: " + "; ".join(problems) + ".", 422)
         claim = claim_marker()
-        taken = session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id, PaymentOrder.job_id.is_(None)).values(job_id=claim))
+        order_id = order.id
+        taken = session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id, PaymentOrder.job_id.is_(None)).values(job_id=claim))
         session.commit()
         if taken.rowcount != 1:
             raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
@@ -193,6 +194,13 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
             if status != 200 and status != 201 or not isinstance(created, dict) or not created.get("job_id"):
                 raise AccountError("JOB_REFUSED", "The job could not be created: " + _reason(created), 422 if status in (400, 422) else 502)
             job_id = created["job_id"]
+            # A slow request may have outlived its claim. Don't activate a second job.
+            owns_claim = (PaymentOrder.id == order_id, PaymentOrder.job_id == claim)
+            current = session.scalar(select(PaymentOrder.id).where(*owns_claim))
+            session.rollback()
+            if current is None:
+                cancel_quietly(coordinator, job_id)
+                raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
             status, started = coordinator("POST", f"/jobs/{job_id}/activate", None)
             if status != 200:
                 coordinator("POST", f"/jobs/{job_id}/cancel", None)  # best effort: do not leave a job that was never paid for to start later
@@ -205,8 +213,12 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
         except AccountError:
             release(session, order.id, claim)
             raise
+        linked = session.execute(update(PaymentOrder).where(*owns_claim).values(job_id=job_id))
+        if linked.rowcount != 1:  # the claim changed during activation
+            session.rollback()
+            cancel_quietly(coordinator, job_id)
+            raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
         session.add(JobOwner(job_id=job_id, org_id=org_id))
-        session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id).values(job_id=job_id))
         session.commit()
         return {"job_id": job_id, "order_id": order.id, "state": (started or {}).get("state")}
 
