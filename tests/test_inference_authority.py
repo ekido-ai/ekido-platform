@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from ekido_platform import accounts
 from ekido_platform.accounts import InferenceUsage, JobOwner
 from ekido_platform.main import Settings, create_app
+from ekido_platform.v1_inference_authority import allowed_engine_hosts, model_manifest
 
 
 class InferenceAuthority(unittest.TestCase):
@@ -46,6 +47,39 @@ class InferenceAuthority(unittest.TestCase):
     def reserve(self, key=None, headers=None):
         return self.client.post('/internal/inference/reserve', headers=headers or self.headers,
                                 json={'api_key': key or self.key, 'model_id': 'model1'})
+
+    def test_exact_engine_origins(self):
+        hosts = allowed_engine_hosts("ekido-engine, engine.svc")
+        self.manifest["engine_url"] = "http://ekido-engine:9000"
+        self.write_manifest()
+        with self.assertRaises(ValueError):
+            model_manifest(self.root, "model1")
+        self.assertEqual(model_manifest(self.root, "model1", hosts), self.manifest)
+        for origin in ("http://other:9000", "http://ekido-engine.evil.com:9000", "http://evil-ekido-engine:9000",
+                       "http://192.0.2.1:9000", "http://[2001:db8::1]:9000", "http://user@ekido-engine:9000",
+                       "http://ekido-engine:9000/path", "http://Ekido-engine:9000", "http://ekido-engine.:9000",
+                       "https://ekido-engine:9000", "http://ekido-engine", "http://ekido-engine:9000?",
+                       "http://ekido-engine:9000#fragment", "http://ekido-engine:9000/.."):
+            self.manifest["engine_url"] = origin
+            self.write_manifest()
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                model_manifest(self.root, "model1", hosts)
+
+    def test_configured_engine_for_readiness_and_reservation(self):
+        self.manifest["engine_url"] = "http://ekido-engine:9000"
+        self.write_manifest()
+        settings = self.app.state.settings.model_copy(update={"inference_allowed_engine_hosts": "ekido-engine"})
+        client = TestClient(create_app(settings, engine=self.app.state.engine))
+        ready = client.get("/internal/inference/ready", headers=self.headers)
+        self.assertEqual(ready.json()["engines"], [self.manifest["engine_url"]])
+        result = client.post("/internal/inference/reserve", headers=self.headers,
+                             json={"api_key": self.key, "model_id": "model1"})
+        self.assertEqual(result.json()["engine_url"], self.manifest["engine_url"])
+
+    def test_invalid_engine_list(self):
+        for entry in ("*.svc", "host:80", "Host", "host.", "192.0.2.1", "::1", "127.1", "0x7f000001", "", "-host"):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "INFERENCE_ALLOWED_ENGINE_HOSTS"):
+                allowed_engine_hosts("ekido-engine," + entry)
 
     def test_authorization_scope_ownership_and_revocation(self):
         self.assertEqual(self.reserve(headers={'x-ekido-inference-token': 'bad'}).status_code, 401)
