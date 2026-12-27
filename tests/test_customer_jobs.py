@@ -138,9 +138,25 @@ class CustomerJobs(unittest.TestCase):
         ]
         now = datetime(2026, 11, 28, 19, 40, 30, tzinfo=timezone.utc)
         timing = job_timing({"state": "VALIDATING"}, events, now)
-        self.assertEqual(timing, {"waiting_for_device": False, "training_seconds": 20.0, "steps_per_second": 1.0, "checking_seconds": 600.0, "checks_answered": 1})
+        self.assertEqual(timing, {"waiting_for_device": False, "training_seconds": 20.0, "steps_per_second": 1.0, "checking_seconds": 600.0, "checks_answered": 1, "check_progress": None})
         self.assertNotIn("ab" * 20, json.dumps(timing))
         self.assertEqual(job_timing({"state": "RUNNING"}, events, now)["checking_seconds"], None)  # only while it is being checked
+
+    def test_check_progress_is_only_shown_while_validating_and_validated(self):
+        # Older coordinator without check_progress still works.
+        self.assertIsNone(job_timing({"state": "VALIDATING"}, [])["check_progress"])
+        # Valid pair during VALIDATING passes through with only done and total.
+        valid = {"state": "VALIDATING", "check_progress": {"done": 12, "total": 40, "verifier": "0x" + "ab" * 20, "score": 0.9}}
+        self.assertEqual(job_timing(valid, [])["check_progress"], {"done": 12, "total": 40})
+        # Hidden outside VALIDATING.
+        for state in ("OPEN", "RUNNING", "COMPLETED", "SETTLED", "REFUNDED"):
+            with self.subTest(state=state):
+                self.assertIsNone(job_timing({"state": state, "check_progress": {"done": 12, "total": 40}}, [])["check_progress"])
+        # Invalid shapes and values become None.
+        for bad in (None, [], "1/2", {}, {"done": 1}, {"total": 2}, {"done": -1, "total": 5}, {"done": 6, "total": 5},
+                    {"done": 0, "total": 0}, {"done": 1.0, "total": 5}, {"done": True, "total": 5}, {"done": "1", "total": 5}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(job_timing({"state": "VALIDATING", "check_progress": bad}, [])["check_progress"])
 
     def test_a_job_with_no_device_says_it_is_waiting(self):
         waiting = [{"type": "failure.warning", "ts": "2026-11-28T19:00:00+00:00", "data": {"rule": "NO_PROVIDER", "detail": "anything"}}]

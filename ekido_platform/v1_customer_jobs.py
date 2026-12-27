@@ -59,6 +59,18 @@ def _when(value: Any) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
+def _check_progress(value: Any) -> dict[str, int] | None:
+    """Only a valid (done, total) pair of integers leaves here; anything else becomes None."""
+    if not isinstance(value, dict):
+        return None
+    done, total = value.get("done"), value.get("total")
+    if type(done) is not int or type(total) is not int:
+        return None
+    if total < 1 or not (0 <= done <= total):
+        return None
+    return {"done": done, "total": total}
+
+
 def job_timing(job: dict, events: list[dict], now: datetime | None = None) -> dict[str, Any]:
     """Only times and counts, for a page that shows how long things take: whether the job waits for a device, how fast the training
     goes, how long the final check has run and how many checkers have answered. No device or checker is named, listed or identified:
@@ -88,6 +100,7 @@ def job_timing(job: dict, events: list[dict], now: datetime | None = None) -> di
         "steps_per_second": round((max(steps) - min(steps)) / seconds, 2) if seconds and seconds > 0 and len(steps) > 1 else None,
         "checking_seconds": round(max(0.0, (now - checking).total_seconds()), 1) if checking and state == "VALIDATING" else None,
         "checks_answered": len(answered),
+        "check_progress": _check_progress(job.get("check_progress")) if state == "VALIDATING" else None,
     }
 
 
