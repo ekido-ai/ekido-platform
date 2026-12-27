@@ -28,11 +28,13 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, UniqueConstraint, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from ekido_core.quotes import LLM_BASES, gst
 
-from .models import Base, Timestamped, utcnow
+from .models import Base, Timestamped, new_id, utcnow
 from .payments import Gateway, PaymentError
 
 PRICES_PROVISIONAL = True
@@ -284,8 +286,13 @@ class PlansService:
         if count > limit:
             return False
         if session.scalar(select(PlanUsage.id).where(PlanUsage.org_id == org_id, PlanUsage.kind == kind, PlanUsage.period == period)) is None:
-            session.add(PlanUsage(org_id=org_id, kind=kind, period=period, used=0))
-            session.flush()
+            insert_fn = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+            with session.no_autoflush:
+                session.execute(
+                    insert_fn(PlanUsage)
+                    .values(id=new_id(), created_at=utcnow(), org_id=org_id, kind=kind, period=period, used=0)
+                    .on_conflict_do_nothing(index_elements=["org_id", "kind", "period"])
+                )
         result = session.execute(update(PlanUsage).where(PlanUsage.org_id == org_id, PlanUsage.kind == kind, PlanUsage.period == period, PlanUsage.used + count <= limit).values(used=PlanUsage.used + count))
         session.commit()
         return result.rowcount == 1

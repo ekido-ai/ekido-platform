@@ -8,13 +8,15 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ekido_core.quotes import GST_BPS, LLM_BASES, gst
 
 from ekido_platform import plans
 from ekido_platform.main import Settings, create_app
+from ekido_platform.models import User
 from ekido_platform.payments import PaymentError, RazorpayRail
 from ekido_platform.plans import (ACTIVE, CANCELLED, HALTED, PAID, PAST_DUE, PENDING, PLANS, PlanLimit, PlansService, PlanUsage, TeamPlan,
                                   tier_for, tier_price_paise)
@@ -328,6 +330,107 @@ class LimitTests(Base):
         self.assertEqual(sorted(results), ["ok", "refused", "refused", "refused"])
         with Session(engine) as session:
             self.assertEqual(session.scalar(select(PlanUsage.used)), free)
+
+    def _file_engine(self):
+        import os, tempfile
+        from sqlalchemy import create_engine
+        from ekido_platform.models import Base as Tables
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        engine = create_engine(f"sqlite:///{os.path.join(folder.name, 'usage.db')}", connect_args={"timeout": 15})
+        self.addCleanup(engine.dispose)
+        Tables.metadata.create_all(engine)
+        return engine
+
+    def _run_concurrent_first_consumes(self, engine, count):
+        from unittest.mock import patch
+
+        barrier = threading.Barrier(2)
+        seen = threading.local()
+        orig_scalar = Session.scalar
+
+        def racing_scalar(session, stmt, *args, **kwargs):
+            result = orig_scalar(session, stmt, *args, **kwargs)
+            if result is None and str(stmt).startswith("SELECT plan_usage.id") and not getattr(seen, "waited", False):
+                seen.waited = True
+                barrier.wait(timeout=5)
+            return result
+
+        results, errors = [], []
+
+        def attempt():
+            with Session(engine) as session:
+                try:
+                    self.service.consume_requests(session, ORG, count)
+                    results.append("ok")
+                except PlanLimit:
+                    results.append("refused")
+                except Exception as exc:
+                    errors.append(exc)
+
+        with patch.object(Session, "scalar", racing_scalar):
+            threads = [threading.Thread(target=attempt) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+        self.assertEqual(errors, [])
+        return sorted(results)
+
+    def test_two_first_requests_in_the_same_period_both_count(self):
+        engine = self._file_engine()
+        results = self._run_concurrent_first_consumes(engine, 1)
+        self.assertEqual(results, ["ok", "ok"])
+        with Session(engine) as session:
+            rows = list(session.scalars(select(PlanUsage)))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].used, 2)
+
+    def test_two_first_requests_never_pass_the_limit(self):
+        engine = self._file_engine()
+        limit = PLANS["free"].requests_included
+        count = limit // 2 + 100
+        results = self._run_concurrent_first_consumes(engine, count)
+        self.assertEqual(results, ["ok", "refused"])
+        with Session(engine) as session:
+            self.assertEqual(session.scalar(select(PlanUsage.used)), count)
+
+    def test_concurrent_first_request_does_not_lose_other_work_in_the_session(self):
+        from unittest.mock import patch
+
+        engine = self._file_engine()
+        free = PLANS["free"].requests_included
+        orig_scalar = Session.scalar
+        injected = False
+
+        def racing_scalar(session, stmt, *args, **kwargs):
+            nonlocal injected
+            if not injected and str(stmt).startswith("SELECT plan_usage.id"):
+                injected = True
+                with Session(engine) as other:
+                    self.service.consume_requests(other, ORG, 1)
+                return None
+            return orig_scalar(session, stmt, *args, **kwargs)
+
+        with Session(engine, autoflush=False) as session:
+            session.add(User(display_name="keep-me"))
+            with patch.object(Session, "scalar", racing_scalar):
+                left = self.service.consume_requests(session, ORG, 1)
+        self.assertEqual(left, free - 2)
+        with Session(engine) as session:
+            self.assertEqual(session.scalar(select(PlanUsage.used)), 2)
+            self.assertEqual([u.display_name for u in session.scalars(select(User))], ["keep-me"])
+
+    def test_a_different_integrity_error_in_consume_is_not_swallowed(self):
+        engine = self._file_engine()
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TRIGGER fail_usage_insert BEFORE INSERT ON plan_usage BEGIN SELECT RAISE(ABORT, 'other constraint'); END"))
+        with Session(engine) as session:
+            with self.assertRaises(IntegrityError):
+                self.service.consume_requests(session, ORG, 1)
+        with Session(engine) as check:
+            self.assertEqual(list(check.scalars(select(PlanUsage))), [])
 
 class WiringTests(unittest.TestCase):
     def test_the_app_builds_the_plans_service_only_when_payments_and_both_plan_ids_are_set(self):

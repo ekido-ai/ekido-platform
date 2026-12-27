@@ -5,12 +5,17 @@ import hashlib
 import hmac
 import itertools
 import json
+import os
+import tempfile
+import threading
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ekido_core.canonical import document_hash
@@ -18,6 +23,7 @@ from ekido_core.quotes import make_quote
 
 from ekido_platform import payments
 from ekido_platform.main import Settings, create_app
+from ekido_platform.models import Base as Tables
 from ekido_platform.payments import (CREATED, HELD, NEEDS_REVIEW, REFUNDED, SETTLED, LedgerEntry, PaymentError, PaymentOrder,
                                       RazorpayHttpGateway, RazorpayRail, WebhookEvent, verify_signature)
 
@@ -265,6 +271,163 @@ class WebhookSecurityTests(Base):
         with self.assertRaises(PaymentError) as caught:
             self.rail.handle_webhook(self.session, raw, sign(raw), "e")
         self.assertEqual(caught.exception.code, "BAD_EVENT")
+
+
+class WebhookRaceTests(unittest.TestCase):
+    def _file_engine(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        engine = create_engine(f"sqlite:///{os.path.join(folder.name, 'payments.db')}", connect_args={"timeout": 15})
+        self.addCleanup(engine.dispose)
+        Tables.metadata.create_all(engine)
+        return engine
+
+    def _run_concurrent_webhooks(self, engine, rail, raw, event_id):
+        barrier = threading.Barrier(2)
+        seen = threading.local()
+        orig_get = Session.get
+
+        def racing_get(session, entity, ident, **kw):
+            result = orig_get(session, entity, ident, **kw)
+            if entity is WebhookEvent and ident == event_id and result is None and not getattr(seen, "waited", False):
+                seen.waited = True
+                barrier.wait(timeout=5)
+            return result
+
+        outcomes, errors = [], []
+        sig = sign(raw)
+
+        def deliver():
+            with Session(engine) as session:
+                try:
+                    outcomes.append(rail.handle_webhook(session, raw, sig, event_id))
+                except Exception as exc:
+                    errors.append(exc)
+
+        with patch.object(Session, "get", racing_get):
+            threads = [threading.Thread(target=deliver) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+        self.assertEqual(errors, [])
+        return sorted(outcomes)
+
+    def test_two_concurrent_deliveries_of_the_same_capture_apply_once_and_answer_duplicate(self):
+        engine = self._file_engine()
+        gateway = FakeGateway()
+        rail = RazorpayRail(gateway, SECRET)
+        with Session(engine) as session:
+            order = rail.create_order(session, org_id=ORG, quote_id="q-race", quote=quote())
+            order_id, gateway_order_id = order.id, order.gateway_order_id
+        pid = gateway.pay(gateway_order_id, "upi")
+        raw = event("payment.captured", gateway.payments[pid])
+
+        outcomes = self._run_concurrent_webhooks(engine, rail, raw, "evt_cap_race")
+
+        self.assertEqual(outcomes, ["duplicate", "held"])
+        self.assertEqual(gateway.calls.count("fetch_payment"), 1)
+        with Session(engine) as session:
+            order = session.get(PaymentOrder, order_id)
+            self.assertEqual((order.status, order.gateway_payment_id), (HELD, pid))
+            entries = list(session.scalars(select(LedgerEntry).where(LedgerEntry.order_id == order_id)))
+            self.assertEqual([(e.kind, e.amount_paise) for e in entries], [("CAPTURE", order.amount_paise)])
+            saved = session.get(WebhookEvent, "evt_cap_race")
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved.outcome, "held")
+
+    def test_two_concurrent_deliveries_of_the_same_failure_increment_once(self):
+        engine = self._file_engine()
+        gateway = FakeGateway()
+        rail = RazorpayRail(gateway, SECRET)
+        with Session(engine) as session:
+            order = rail.create_order(session, org_id=ORG, quote_id="q-fail-race", quote=quote())
+            order_id, gateway_order_id = order.id, order.gateway_order_id
+        pid = gateway.pay(gateway_order_id, "card", status="failed")
+        raw = event("payment.failed", gateway.payments[pid])
+
+        outcomes = self._run_concurrent_webhooks(engine, rail, raw, "evt_fail_race")
+
+        self.assertEqual(outcomes, ["duplicate", "failed_recorded"])
+        with Session(engine) as session:
+            order = session.get(PaymentOrder, order_id)
+            self.assertEqual((order.status, order.failed_attempts), (CREATED, 1))
+            self.assertEqual(session.get(WebhookEvent, "evt_fail_race").outcome, "failed_recorded")
+
+    def test_two_concurrent_subscription_events_apply_once_even_though_sync_commits_inside(self):
+        from ekido_platform.plans import ACTIVE, PlansService, TeamPlan
+
+        engine = self._file_engine()
+        now = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+        class SubGateway:
+            def __init__(self):
+                self.fetches = 0
+
+            def create_subscription(self, *, plan_id, total_count, notes):
+                return {"id": "sub_race", "plan_id": plan_id, "status": "created"}
+
+            def fetch_subscription(self, subscription_id):
+                self.fetches += 1
+                return {"id": subscription_id, "plan_id": "plan_s", "status": "active",
+                        "current_start": int(now.timestamp()), "current_end": int((now + timedelta(days=30)).timestamp())}
+
+        sub_gateway = SubGateway()
+        plans_service = PlansService(sub_gateway, {"starter": "plan_s", "business": "plan_b"}, now=lambda: now)
+        rail = RazorpayRail(sub_gateway, SECRET, on_subscription_event=plans_service.sync_subscription)
+        with Session(engine) as session:
+            plans_service.subscribe(session, ORG, "starter")
+        raw = json.dumps({"event": "subscription.activated", "payload": {"subscription": {"entity": {"id": "sub_race"}}}}, separators=(",", ":")).encode()
+
+        outcomes = self._run_concurrent_webhooks(engine, rail, raw, "evt_sub_race")
+
+        self.assertEqual(outcomes, ["duplicate", "synced_active"])
+        self.assertEqual(sub_gateway.fetches, 1)
+        with Session(engine) as session:
+            row = session.scalar(select(TeamPlan).where(TeamPlan.org_id == ORG))
+            self.assertEqual(row.status, ACTIVE)
+            self.assertEqual(session.get(WebhookEvent, "evt_sub_race").outcome, "synced_active")
+
+    def test_an_error_inside_the_handler_leaves_the_event_retryable(self):
+        engine = self._file_engine()
+        gateway = FakeGateway()
+        rail = RazorpayRail(gateway, SECRET)
+        with Session(engine) as session:
+            order = rail.create_order(session, org_id=ORG, quote_id="q-err", quote=quote())
+            order_id, gateway_order_id = order.id, order.gateway_order_id
+        pid = gateway.pay(gateway_order_id, "upi")
+        raw = event("payment.captured", gateway.payments[pid])
+
+        original = rail._on_captured
+
+        def exploding(session, entity):
+            session.get(PaymentOrder, order_id).status = NEEDS_REVIEW
+            raise RuntimeError("boom halfway")
+
+        with Session(engine) as session:
+            rail._on_captured = exploding
+            with self.assertRaisesRegex(RuntimeError, "boom halfway"):
+                rail.handle_webhook(session, raw, sign(raw), "evt_boom")
+            self.assertIsNone(session.get(WebhookEvent, "evt_boom"))
+            self.assertEqual(session.get(PaymentOrder, order_id).status, CREATED)
+            self.assertEqual(list(session.scalars(select(LedgerEntry))), [])
+
+            rail._on_captured = original
+            self.assertEqual(rail.handle_webhook(session, raw, sign(raw), "evt_boom"), "held")
+            self.assertEqual(session.get(PaymentOrder, order_id).status, HELD)
+            self.assertEqual(session.get(WebhookEvent, "evt_boom").outcome, "held")
+
+    def test_a_different_integrity_error_on_webhook_insert_is_not_swallowed(self):
+        engine = self._file_engine()
+        rail = RazorpayRail(FakeGateway(), SECRET)
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TRIGGER fail_webhook_insert BEFORE INSERT ON webhook_events BEGIN SELECT RAISE(ABORT, 'other constraint'); END"))
+        raw = event("order.paid", {})
+        with Session(engine) as session:
+            with self.assertRaises(IntegrityError):
+                rail.handle_webhook(session, raw, sign(raw), "evt_other_err")
+        with Session(engine) as check:
+            self.assertIsNone(check.get(WebhookEvent, "evt_other_err"))
 
 
 class SettleAndRefundTests(Base):
