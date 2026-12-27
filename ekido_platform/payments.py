@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Integer, String, UniqueConstraint, select, update
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -59,6 +59,7 @@ class PaymentError(ValueError):
 
 class PaymentOrder(Timestamped, Base):
     __tablename__ = "payment_orders"
+    __table_args__ = (Index("ix_payment_orders_quote_id_org_id", "quote_id", "org_id"), Index("ix_payment_orders_created_at", "created_at"),)
     org_id: Mapped[str] = mapped_column(String(36), index=True)
     quote_id: Mapped[str] = mapped_column(String(64))
     terms_hash: Mapped[str] = mapped_column(String(64), index=True)

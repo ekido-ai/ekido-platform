@@ -181,6 +181,7 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
         if taken.rowcount != 1:
             raise AccountError("ALREADY_STARTED", "A job has already been started from this order.", 409)
         budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
+        session.rollback()  # Reading the budget after commit opened a new transaction.
         job_id = None
         try:
             if dataset_blob is not None:

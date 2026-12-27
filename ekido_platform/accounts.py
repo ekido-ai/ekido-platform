@@ -15,7 +15,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, func, select
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .models import Base, Timestamped, User, utcnow
@@ -123,6 +123,7 @@ class JobOwner(Base):
 class InferenceUsage(Base):
     """An invocation reservation; never contains prompts or responses."""
     __tablename__ = "inference_usage"
+    __table_args__ = (Index("ix_inference_usage_key_id_created_at", "key_id", "created_at"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     key_id: Mapped[str] = mapped_column(ForeignKey("api_keys.id"), index=True)
     model_id: Mapped[str] = mapped_column(String(120))

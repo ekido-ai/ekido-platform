@@ -41,7 +41,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, DateTime, Integer, LargeBinary, String, delete, select, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, defer, mapped_column
 
 from ekido_core import distill_contract
 from ekido_core.recipes import recipe
@@ -147,7 +147,7 @@ def generation_request(quote: dict, dataset: Dataset, *, attempt: int, wrapper: 
 
 
 def own(session: Session, org_id: str, distillation_id: str, *, for_update: bool = False) -> Distillation:
-    row = session.get(Distillation, distillation_id, with_for_update=for_update)
+    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)], with_for_update=for_update)
     if row is None or row.org_id != org_id:
         raise AccountError("NOT_FOUND", "No such distillation.", 404)
     return row
@@ -211,7 +211,7 @@ def sweep_stuck_generations(session: Session, rail, *, older_than: timedelta, no
     cutoff = now - older_than
     failed = errors = 0
     handled: set[str] = set()
-    for row in list(session.scalars(select(Distillation).where(Distillation.state == GENERATING))):
+    for row in list(session.scalars(select(Distillation).options(defer(Distillation.generated)).where(Distillation.state == GENERATING))):
         since = row.generating_since or row.created_at
         since = since if since.tzinfo else since.replace(tzinfo=cutoff.tzinfo)
         if since > cutoff:
@@ -224,7 +224,7 @@ def sweep_stuck_generations(session: Session, rail, *, older_than: timedelta, no
             session.rollback()
             failed += 1  # it is FAILED now (the state was saved before the refund); only the refund is outstanding
             errors += 1
-    for row in list(session.scalars(select(Distillation).where(Distillation.state.in_((FAILED, REJECTED))))):
+    for row in list(session.scalars(select(Distillation).options(defer(Distillation.generated)).where(Distillation.state.in_((FAILED, REJECTED))))):
         if row.id in handled:
             continue  # just failed above; its refund was tried once in this run
         try:
@@ -237,7 +237,7 @@ def sweep_stuck_generations(session: Session, rail, *, older_than: timedelta, no
 
 def accept_rows(session: Session, distillation_id: str, body: Generated, rail, wrapper: data_lock.IdentityWrapper | None) -> Distillation:
     """The Coordinator's report that generation finished. Idempotent: a repeat after the state moved on changes nothing."""
-    row = session.get(Distillation, distillation_id)
+    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)])
     if row is None:
         raise AccountError("NOT_FOUND", "No such distillation.", 404)
     if row.state != GENERATING:
@@ -278,7 +278,7 @@ def accept_rows(session: Session, distillation_id: str, body: Generated, rail, w
 
 
 def fail_generation(session: Session, distillation_id: str, reason: str, rail) -> Distillation:
-    row = session.get(Distillation, distillation_id)
+    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)])
     if row is None:
         raise AccountError("NOT_FOUND", "No such distillation.", 404)
     if row.state != GENERATING:
@@ -436,6 +436,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
         try:
             spec, policy = _training_job(order.quote, combined, data_lock.read_dataset(combined, wrapper))
             budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
+            session.rollback()  # The claim is durable. Release the read transaction before activation.
             status, created = create_paid_job(post, {"workload": spec, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": 86_400})
             if status not in (200, 201) or not isinstance(created, dict) or not created.get("job_id"):
                 raise AccountError("JOB_REFUSED", "The training job could not be created.", 422 if status in (400, 422) else 502)

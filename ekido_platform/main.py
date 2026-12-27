@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     trusted_proxies: str = ""
 
     database_url: str = "sqlite://"
+    pool_size: int = Field(default=5, gt=0)
+    max_overflow: int = Field(default=10, ge=0)
+    pool_timeout: float = Field(default=30, gt=0)
+    pool_pre_ping: bool = True
     data_key_wrap: str = Field(default="", repr=False)
     kms_key_id: str = "alias/ekido-data"
     kms_region: str = "ap-south-1"
@@ -91,17 +95,19 @@ class Settings(BaseSettings):
     valkey_url: str = ""
 
 
-def create_engine_for(database_url: str) -> Engine:
+def create_engine_for(database_url: str, settings: Settings | None = None) -> Engine:
     if database_url in ("sqlite://", "sqlite:///:memory:"):
         return create_engine(database_url, poolclass=StaticPool, connect_args={"check_same_thread": False})
-    return create_engine(database_url, pool_pre_ping=True)
+    settings = settings or Settings(_env_file=None)
+    return create_engine(database_url, pool_size=settings.pool_size, max_overflow=settings.max_overflow,
+                         pool_timeout=settings.pool_timeout, pool_pre_ping=settings.pool_pre_ping)
 
 
 def create_app(settings: Settings | None = None, engine: Engine | None = None, *, assistant_transport=None) -> FastAPI:
     settings = settings or Settings()
     wrapper = make_wrapper(settings)
     proxies = parse_proxies(settings.trusted_proxies)
-    engine = engine or create_engine_for(settings.database_url)
+    engine = engine or create_engine_for(settings.database_url, settings)
     # SQLite (tests): create the tables. Postgres: the schema belongs to the migrations in apps/platform/alembic,
     # which the service unit runs before it starts.
     from . import payments, plans, privacy, v1_admin, v1_assistant, v1_datasets, v1_distill, v1_invoices  # noqa: F401  (register their tables before create_all)
@@ -193,7 +199,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     def export_payments(session, user_id, org_ids):
         from sqlalchemy import select
 
-        rows = session.scalars(select(payments.PaymentOrder).where(payments.PaymentOrder.org_id.in_(org_ids or [""])).order_by(payments.PaymentOrder.created_at))
+        from sqlalchemy.orm import defer
+
+        rows = session.scalars(select(payments.PaymentOrder).options(defer(payments.PaymentOrder.quote)).where(payments.PaymentOrder.org_id.in_(org_ids or [""])).order_by(payments.PaymentOrder.created_at))
         return [{"order_id": o.id, "team": o.org_id, "amount_paise": o.amount_paise, "currency": o.currency, "status": o.status, "terms_hash": o.terms_hash, "created_at": o.created_at.isoformat()} for o in rows]
 
     def export_plans(session, user_id, org_ids):

@@ -96,6 +96,7 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
             email = session.scalar(select(UserEmail.email).where(UserEmail.user_id == who.user_id))
         if not allowed or email is None or accounts.normalise_email(email) not in allowed:
             raise AccountError("NOT_FOUND", "Not found.", 404)
+        session.close()
         return who.user_id, email
 
     def read(path: str) -> Any:
@@ -167,9 +168,10 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
         """Paid and unpaid orders, newest first, with the team's name."""
         from .payments import PaymentOrder
 
-        names = dict(session.execute(select(Org.id, Org.name)).all())
-        rows = session.scalars(select(PaymentOrder).order_by(PaymentOrder.created_at.desc()).limit(200))
-        return [{"order_id": o.id, "org_id": o.org_id, "team": names.get(o.org_id), "amount_paise": o.amount_paise, "currency": o.currency,
+        rows = session.execute(select(PaymentOrder.id, PaymentOrder.org_id, PaymentOrder.amount_paise, PaymentOrder.currency,
+                                      PaymentOrder.status, PaymentOrder.job_id, PaymentOrder.created_at, Org.name)
+                               .outerjoin(Org, Org.id == PaymentOrder.org_id).order_by(PaymentOrder.created_at.desc()).limit(200))
+        return [{"order_id": o.id, "org_id": o.org_id, "team": o.name, "amount_paise": o.amount_paise, "currency": o.currency,
                  "status": o.status, "job_id": o.job_id, "created_at": o.created_at.isoformat() if o.created_at else None} for o in rows]
 
     @router.post("/orders/{order_id}/refund")
@@ -205,9 +207,9 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
         """Every team and whether the assistant is switched on for it (off by default)."""
         from .v1_assistant import AssistantTeam
 
-        enabled = dict(session.execute(select(AssistantTeam.org_id, AssistantTeam.enabled)).all())
-        return [{"org_id": o.id, "team": o.name, "enabled": bool(enabled.get(o.id, False))}
-                for o in session.scalars(select(Org).order_by(Org.created_at.desc()).limit(500))]
+        rows = session.execute(select(Org.id, Org.name, AssistantTeam.enabled).outerjoin(AssistantTeam, AssistantTeam.org_id == Org.id)
+                               .order_by(Org.created_at.desc()).limit(500))
+        return [{"org_id": o.id, "team": o.name, "enabled": bool(o.enabled)} for o in rows]
 
     @router.put("/assistant/teams/{org_id}")
     def assistant_switch(org_id: str, body: AssistantSwitch, who: tuple[str, str] = Depends(admin),
