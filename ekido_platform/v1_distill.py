@@ -46,7 +46,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from ekido_core import distill_contract
 from ekido_core.recipes import recipe
 
-from . import accounts
+from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
 from .models import Base, Timestamped, utcnow
 from .payments import HELD, PaymentError, PaymentOrder
@@ -73,7 +73,8 @@ class Distillation(Timestamped, Base):
     state: Mapped[str] = mapped_column(String(16), index=True)
     generation_job_id: Mapped[str | None] = mapped_column(String(36))
     generating_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when the current generation started; see `sweep_stuck_generations`
-    generated: Mapped[bytes | None] = mapped_column(LargeBinary)  # generated.jsonl, exactly as the Coordinator stored it
+    generated: Mapped[bytes | None] = mapped_column(LargeBinary)
+    generated_wrapped_key: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     generated_rows: Mapped[int] = mapped_column(Integer, default=0)
     generated_sha256: Mapped[str | None] = mapped_column(String(64))
     sample: Mapped[list] = mapped_column(JSON, default=list)  # indexes into the generated rows
@@ -117,11 +118,12 @@ def normalise(value: str) -> str:
     return re.sub(r"\s+", " ", value.strip()).casefold()
 
 
-def generation_request(quote: dict, dataset: Dataset, *, attempt: int) -> tuple[dict, str]:
+def generation_request(quote: dict, dataset: Dataset, *, attempt: int, wrapper: data_lock.IdentityWrapper | None) -> tuple[dict, str]:
     """The generation job for a paid quote: the `distill-gen/v1` spec and `seeds.jsonl`, both as docs/api/distill-gen-v1.md in ekido-core says.
     The test rows never leave the Platform: the spec carries only hashes of their inputs."""
     r = recipe(dataset.recipe_id)
-    seeds = [{column: row[column] for column in r.columns} for row in split_rows(dataset.content, "train")]
+    content = data_lock.read_dataset(dataset, wrapper)
+    seeds = [{column: row[column] for column in r.columns} for row in split_rows(content, "train")]
     seeds_bytes = distill_contract.jsonl_bytes(seeds)
     wanted = quote["plan"]["generated_rows"]
     spec = {
@@ -130,7 +132,7 @@ def generation_request(quote: dict, dataset: Dataset, *, attempt: int) -> tuple[
         "teacher": {"id": distill_contract.TEACHER_ID, "revision": distill_contract.TEACHER_REVISION,
                     "quantization": distill_contract.TEACHER_QUANTIZATION},
         "seeds": {"sha256": hashlib.sha256(seeds_bytes).hexdigest(), "bytes": len(seeds_bytes), "rows": len(seeds)},
-        "test_input_sha256": distill_contract.test_input_hashes(dataset.recipe_id, split_rows(dataset.content, "test")),
+        "test_input_sha256": distill_contract.test_input_hashes(dataset.recipe_id, split_rows(content, "test")),
         "per_seed": min(20, max(1, -(-wanted // max(1, len(seeds))))),
         "generation_seed": int(dataset.sha256[:8], 16) % 1_000_000 + attempt,
         "max_new_tokens": 96,
@@ -144,18 +146,18 @@ def generation_request(quote: dict, dataset: Dataset, *, attempt: int) -> tuple[
     return spec, seeds_bytes.decode("utf-8")
 
 
-def own(session: Session, org_id: str, distillation_id: str) -> Distillation:
-    row = session.get(Distillation, distillation_id)
+def own(session: Session, org_id: str, distillation_id: str, *, for_update: bool = False) -> Distillation:
+    row = session.get(Distillation, distillation_id, with_for_update=for_update)
     if row is None or row.org_id != org_id:
         raise AccountError("NOT_FOUND", "No such distillation.", 404)
     return row
 
 
-def generated_rows(row: Distillation) -> list[dict]:
-    return [json.loads(line) for line in (row.generated or b"").decode("utf-8").splitlines() if line.strip()]
+def generated_rows(row: Distillation, wrapper: data_lock.IdentityWrapper | None) -> list[dict]:
+    return [json.loads(line) for line in data_lock.read_generated(row, wrapper).decode("utf-8").splitlines() if line.strip()]
 
 
-def view(row: Distillation, *, with_sample: bool = False) -> dict[str, Any]:
+def view(row: Distillation, *, with_sample: bool = False, wrapper: data_lock.IdentityWrapper | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"distillation_id": row.id, "order_id": row.order_id, "state": row.state, "generated_rows": row.generated_rows,
                            "removed": len(row.removed or []), "regenerations_left": max(0, MAX_REGENERATIONS - row.regenerations),
                            "training_job_id": row.training_job_id, "reason": row.reason}
@@ -163,7 +165,7 @@ def view(row: Distillation, *, with_sample: bool = False) -> dict[str, Any]:
         sample = row.sample or []
         out["suggest_regenerate"] = bool(sample) and len(row.removed or []) / len(sample) > SUGGEST_REGENERATE_ABOVE
         if with_sample:
-            rows = generated_rows(row)
+            rows = generated_rows(row, wrapper)
             out["sample"] = [{"index": i, "removed": i in (row.removed or []), **rows[i]} for i in sample]
     return out
 
@@ -186,9 +188,9 @@ def _ensure_refunded(session: Session, row: Distillation, rail) -> None:
         _refund(rail, session, row.order_id, row.reason or "distillation ended without a model")
 
 
-def _start_generation(session: Session, row: Distillation, quote: dict, dataset: Dataset, coordinator: CoordinatorPost) -> None:
+def _start_generation(session: Session, row: Distillation, quote: dict, dataset: Dataset, coordinator: CoordinatorPost, wrapper: data_lock.IdentityWrapper | None) -> None:
     """Ask the Coordinator for the generation job. On any refusal nothing changes and the caller sees why."""
-    spec, seeds_jsonl = generation_request(quote, dataset, attempt=row.regenerations)
+    spec, seeds_jsonl = generation_request(quote, dataset, attempt=row.regenerations, wrapper=wrapper)
     try:
         status, created = coordinator("POST", "/distillations", {"spec": spec, "distillation_id": row.id, "seeds_jsonl": seeds_jsonl})
     except OSError:
@@ -233,7 +235,7 @@ def sweep_stuck_generations(session: Session, rail, *, older_than: timedelta, no
     return {"failed": failed, "refund_errors": errors}
 
 
-def accept_rows(session: Session, distillation_id: str, body: Generated, rail) -> Distillation:
+def accept_rows(session: Session, distillation_id: str, body: Generated, rail, wrapper: data_lock.IdentityWrapper | None) -> Distillation:
     """The Coordinator's report that generation finished. Idempotent: a repeat after the state moved on changes nothing."""
     row = session.get(Distillation, distillation_id)
     if row is None:
@@ -254,7 +256,7 @@ def accept_rows(session: Session, distillation_id: str, body: Generated, rail) -
         r = recipe(dataset.recipe_id)
         columns = set(r.columns)
         source = r.columns[0]
-        test_inputs = {normalise(x[source]) for x in split_rows(dataset.content, "test")}
+        test_inputs = {normalise(x[source]) for x in split_rows(data_lock.read_dataset(dataset, wrapper), "test")}
         if not rows or len(rows) > MAX_GENERATED_ROWS:
             problem = "the generated file has no rows or too many"
         elif any(not isinstance(x, dict) or set(x) != columns or not all(isinstance(x[c], str) and x[c].strip() for c in columns) for x in rows):
@@ -266,9 +268,9 @@ def accept_rows(session: Session, distillation_id: str, body: Generated, rail) -
         session.commit()
         _refund(rail, session, row.order_id, "example generation failed")
         return row
-    row.generated = ("\n".join(json.dumps(x, ensure_ascii=False, sort_keys=True) for x in rows) + "\n").encode("utf-8")
+    content = ("\n".join(json.dumps(x, ensure_ascii=False, sort_keys=True) for x in rows) + "\n").encode("utf-8")
     row.generated_rows = len(rows)
-    row.generated_sha256 = hashlib.sha256(row.generated).hexdigest()
+    data_lock.store_generated(row, content, wrapper)
     row.sample = sorted(secrets.SystemRandom().sample(range(len(rows)), min(SAMPLE_SIZE, len(rows))))
     row.removed, row.state, row.reason = [], REVIEW, None
     session.commit()
@@ -298,7 +300,8 @@ def erase_distillations(session: Session, org_id: str) -> None:
 
 # ----------------------------------------------------------------------------------------------------------------------- the customer routes
 
-def build_distill_router(engine: Engine, principal: Callable, coordinator: CoordinatorPost, rail: Callable[[], Any] = lambda: None) -> APIRouter:
+def build_distill_router(engine: Engine, principal: Callable, coordinator: CoordinatorPost, rail: Callable[[], Any] = lambda: None,
+                         *, wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -330,7 +333,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
             session.rollback()
             raise AccountError("ALREADY_STARTED", "Example generation has already been started for this order.", 409) from None
         try:
-            _start_generation(session, row, quote, dataset, coordinator)
+            _start_generation(session, row, quote, dataset, coordinator, wrapper)
         except AccountError:
             session.rollback()
             raise
@@ -340,7 +343,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
     @router.get("/orgs/{org_id}/distillations/{distillation_id}", tags=["jobs"])
     def show(org_id: str, distillation_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin", "member")
-        return view(own(session, org_id, distillation_id), with_sample=True)
+        return view(own(session, org_id, distillation_id), with_sample=True, wrapper=wrapper)
 
     @router.post("/orgs/{org_id}/distillations/{distillation_id}/remove", tags=["jobs"])
     def remove(org_id: str, distillation_id: str, body: RemoveBody, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
@@ -352,12 +355,12 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
             raise AccountError("NOT_IN_SAMPLE", "Only the rows shown for review can be marked wrong.", 422)
         row.removed = sorted(set(row.removed or []) | set(body.indices))
         session.commit()
-        return view(row, with_sample=True)
+        return view(row, with_sample=True, wrapper=wrapper)
 
     @router.post("/orgs/{org_id}/distillations/{distillation_id}/regenerate", tags=["jobs"])
     def regenerate(org_id: str, distillation_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin")
-        row = own(session, org_id, distillation_id)
+        row = own(session, org_id, distillation_id, for_update=True)  # backfill must not leave a key behind when we clear the file
         if row.state != REVIEW:
             raise AccountError("NOT_IN_REVIEW", f"Examples can only be regenerated from the review step; this is {row.state}.", 409)
         if row.regenerations >= MAX_REGENERATIONS:
@@ -366,11 +369,12 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
         dataset = session.get(Dataset, row.dataset_id)
         row.regenerations += 1
         try:
-            _start_generation(session, row, order.quote, dataset, coordinator)
+            _start_generation(session, row, order.quote, dataset, coordinator, wrapper)
         except AccountError:
             session.rollback()
             raise
-        row.state, row.generated, row.generated_rows, row.generated_sha256, row.sample, row.removed = GENERATING, None, 0, None, [], []
+        row.generated, row.generated_wrapped_key, row.generated_sha256 = None, None, None
+        row.state, row.generated_rows, row.sample, row.removed = GENERATING, 0, [], []
         row.generating_since = utcnow()
         session.commit()
         return view(row)
@@ -384,11 +388,13 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
         order = session.get(PaymentOrder, row.order_id)
         seeds = session.get(Dataset, row.dataset_id)
         if row.state == REVIEW:
-            train = split_rows(seeds.content, "train") + [x for i, x in enumerate(generated_rows(row)) if i not in set(row.removed or [])]
-            test = split_rows(seeds.content, "test")
+            seed_bytes = data_lock.read_dataset(seeds, wrapper)
+            train = split_rows(seed_bytes, "train") + [x for i, x in enumerate(generated_rows(row, wrapper)) if i not in set(row.removed or [])]
+            test = split_rows(seed_bytes, "test")
             content = dataset_bytes(seeds.recipe_id, train, test)
-            combined = Dataset(org_id=org_id, recipe_id=seeds.recipe_id, sha256=hashlib.sha256(content).hexdigest(), bytes=len(content), train_rows=len(train),
-                               test_rows=len(test), redactions=seeds.redactions or {}, content=content)
+            combined = Dataset(org_id=org_id, recipe_id=seeds.recipe_id, train_rows=len(train),
+                               test_rows=len(test), redactions=seeds.redactions or {})
+            data_lock.store_dataset(combined, content, wrapper)
             session.add(combined)
             session.flush()
             row.training_dataset_id, row.state = combined.id, APPROVED
@@ -428,7 +434,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
 
         job_id = None
         try:
-            spec, policy = _training_job(order.quote, combined)
+            spec, policy = _training_job(order.quote, combined, data_lock.read_dataset(combined, wrapper))
             budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
             status, created = create_paid_job(post, {"workload": spec, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": 86_400})
             if status not in (200, 201) or not isinstance(created, dict) or not created.get("job_id"):
@@ -455,7 +461,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
     return router
 
 
-def _training_job(quote: dict, combined: Dataset) -> tuple[dict, dict]:
+def _training_job(quote: dict, combined: Dataset, content: bytes) -> tuple[dict, dict]:
     """The `llm-lora/v1` spec and policy for the approved set: `recipe_job` with the plan's generated rows already inside the dataset."""
     adjusted = {**quote, "plan": {**quote["plan"], "generated_rows": 0}, "dataset_sha256": combined.sha256}
-    return recipe_job(adjusted, combined)
+    return recipe_job(adjusted, combined, content)

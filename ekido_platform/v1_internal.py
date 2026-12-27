@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import privacy
+from . import data_lock, privacy
 from .payments import PaymentError, PaymentOrder, RazorpayRail
 from . import v1_distill
 
@@ -38,7 +38,7 @@ class Settle(BaseModel):
     payouts: dict[str, int]
 
 
-def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRail | None) -> APIRouter:
+def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRail | None, *, wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
     router = APIRouter(prefix="/internal")
 
     def db():
@@ -104,7 +104,7 @@ def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRai
     @router.post("/distillations/{distillation_id}/generated", dependencies=[Depends(guard)])
     def distillation_generated(distillation_id: str, body: v1_distill.Generated, session: Session = Depends(db)) -> dict[str, Any]:
         """The Coordinator's report that example generation finished, with the rows and the verifier's verdict. Idempotent."""
-        row = v1_distill.accept_rows(session, distillation_id, body, rail)
+        row = v1_distill.accept_rows(session, distillation_id, body, rail, wrapper)
         return {"distillation_id": row.id, "state": row.state}
 
     @router.post("/distillations/{distillation_id}/failed", dependencies=[Depends(guard)])

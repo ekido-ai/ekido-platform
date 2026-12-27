@@ -20,8 +20,8 @@ class PolicyFollowsTheQuote(unittest.TestCase):
         if strip_version:  # a quote made before the fact check existed
             quote["quality_terms"] = {k: v for k, v in quote["quality_terms"].items() if k != "scoring"}
         columns = {"product-descriptions": ("attributes", "description")}.get(recipe_id, ("text", "label"))
-        dataset = SimpleNamespace(sha256="b" * 64, recipe_id=recipe_id, content=self.content(columns), redactions={}, bytes=1000, train_rows=500, test_rows=30)
-        return quote, recipe_job(quote, dataset)[1]
+        dataset = SimpleNamespace(sha256="b" * 64, recipe_id=recipe_id, redactions={}, bytes=1000, train_rows=500, test_rows=30)
+        return quote, recipe_job(quote, dataset, self.content(columns))[1]
 
     def content(self, columns):
         import json
