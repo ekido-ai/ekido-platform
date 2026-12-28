@@ -300,5 +300,32 @@ class PostgresRateLimit(unittest.TestCase):
             self.assertEqual(sorted(statuses), [200, 200, 429, 429, 429, 429])
 
 
+class SweepTests(unittest.TestCase):
+    def test_sweep_marks_only_stale_pending_reservations_as_error(self):
+        from datetime import timedelta
+        from ekido_platform.models import utcnow
+
+        internal = 'internal-sweep-token'
+        app = create_app(Settings(database_url='sqlite://', _env_file=None, internal_token=internal))
+        now = utcnow()
+        with Session(app.state.engine) as session:
+            stale = InferenceUsage(id=str(uuid.uuid4()), key_id='k1', model_id='m1', created_at=now - timedelta(seconds=900), status='pending')
+            fresh = InferenceUsage(id=str(uuid.uuid4()), key_id='k1', model_id='m1', created_at=now - timedelta(seconds=30), status='pending')
+            done = InferenceUsage(id=str(uuid.uuid4()), key_id='k1', model_id='m1', created_at=now - timedelta(seconds=900), status='ok', input_tokens=5, output_tokens=7, latency_ms=12)
+            session.add_all([stale, fresh, done])
+            session.commit()
+            stale_id, fresh_id, done_id = stale.id, fresh.id, done.id
+        client = TestClient(app)
+        self.assertEqual(client.post('/internal/inference/sweep').status_code, 404)
+        res = client.post('/internal/inference/sweep', headers={'X-Internal-Token': internal}, json={'older_than_seconds': 600})
+        self.assertEqual((res.status_code, res.json()), (200, {'reaped': 1}))
+        with Session(app.state.engine) as session:
+            self.assertEqual((session.get(InferenceUsage, stale_id).status, session.get(InferenceUsage, stale_id).latency_ms), ('error', 0))
+            self.assertEqual(session.get(InferenceUsage, fresh_id).status, 'pending')
+            self.assertEqual(session.get(InferenceUsage, done_id).status, 'ok')
+        again = client.post('/internal/inference/sweep', headers={'X-Internal-Token': internal})
+        self.assertEqual((again.status_code, again.json()), (200, {'reaped': 0}))
+
+
 if __name__ == '__main__':
     unittest.main()
