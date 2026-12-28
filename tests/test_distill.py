@@ -45,6 +45,7 @@ class FakeCoordinator:
     def __init__(self):
         self.calls, self.down, self.refuse = [], False, set()
         self.n = 0
+        self.slow_start, self.cancel_status, self.state, self.start_status = False, 200, "ASSIGNED", 200
 
     def __call__(self, method, path, body):
         self.calls.append((method, path, body))
@@ -52,6 +53,20 @@ class FakeCoordinator:
             raise OSError("down")
         if path in self.refuse:
             return 422, {"detail": "no device can run this"}
+        if method == "PUT" and path.startswith("/datasets/"):
+            return 201, {"sha256": path.rsplit("/", 1)[-1]}
+        if method == "POST" and path.endswith("/cancel"):
+            if self.cancel_status is None:
+                raise OSError("cancel timed out")
+            return self.cancel_status, {}
+        if method == "GET" and path.startswith("/jobs/"):
+            if self.state is None:
+                raise OSError("state unavailable")
+            return 200, {"state": self.state}
+        if method == "POST" and path.endswith("/activate"):
+            if self.slow_start:
+                raise TimeoutError("activation took too long")
+            return self.start_status, ({"job_id": path.split("/")[2], "state": "ASSIGNED"} if self.start_status == 200 else {"detail": "not funded"})
         self.n += 1
         if path in ("/distillations", "/jobs"):
             return 201, {"job_id": f"{'gen' if path == '/distillations' else 'train'}-{self.n}"}
@@ -479,7 +494,64 @@ class Approving(Base):
         self.assertEqual(created["workload"]["dataset"]["test_rows"], 20)
         self.assertEqual(created["workload"]["dataset"]["sha256"], combined.sha256)
         self.assertEqual(created["budget_usdc"], f"{quote['provider_budget_paise'] / 100:.6f}")
+        upload = self.coordinator.posted(f"/datasets/{combined.sha256}")
+        self.assertEqual(len(upload), 1)
+        self.assertEqual((upload[0][0], upload[0][2]), ("PUT", combined.content))
+        paths = [c[1] for c in self.coordinator.calls]
+        self.assertLess(paths.index(f"/datasets/{combined.sha256}"), paths.index("/jobs"))
         self.assertEqual(self.coordinator.posted(f"/jobs/{job_id}/activate")[0][0], "POST")
+
+    def test_approving_with_ambiguous_activation_keeps_the_order_linked_and_retry_reuses_it(self):
+        order_id, did, _ = self.in_review()
+        c = self.client("asha@example.com")
+        self.coordinator.slow_start = True
+        self.coordinator.cancel_status, self.coordinator.state = None, "OPEN"
+        r = c.post(self.url(did, "/approve"))
+        self.assertEqual((r.status_code, r.json()["error"]), (503, "UNAVAILABLE"))
+        row = self.row(did)
+        self.assertEqual(row.state, "APPROVED")
+        self.assertIsNotNone(row.training_job_id)
+        with Session(self.engine) as s:
+            self.assertEqual(s.get(PaymentOrder, order_id).job_id, row.training_job_id)
+            self.assertEqual(s.scalar(select(JobOwner.org_id).where(JobOwner.job_id == row.training_job_id)), self.org)
+        self.coordinator.slow_start = False
+        before = len(self.coordinator.posted("/jobs"))
+        retry = c.post(self.url(did, "/approve"))
+        self.assertEqual((retry.status_code, retry.json()["state"], retry.json()["job_id"]), (201, "TRAINING", row.training_job_id))
+        self.assertEqual(len(self.coordinator.posted("/jobs")), before)
+
+    def test_approving_reclaims_a_stale_claim_and_uses_a_timestamped_marker(self):
+        import time
+        from ekido_platform import v1_jobs
+
+        order_id, did, _ = self.in_review()
+        with Session(self.engine) as s:
+            s.get(PaymentOrder, order_id).job_id = v1_jobs.claim_marker(time.time() - 601)
+            s.commit()
+        r = self.client("asha@example.com").post(self.url(did, "/approve"))
+        self.assertEqual((r.status_code, r.json()["state"]), (201, "TRAINING"))
+
+    def test_an_expired_claim_cannot_activate_a_second_training_job(self):
+        order_id, did, _ = self.in_review()
+        winner = "retry-" + order_id[:8]
+
+        def delayed(method, path, body):
+            reply = self.coordinator(method, path, body)
+            if path == "/jobs":
+                with Session(self.engine) as s:
+                    s.get(PaymentOrder, order_id).job_id = winner
+                    s.add(JobOwner(job_id=winner, org_id=self.org))
+                    s.commit()
+            return reply
+
+        self.app.state.coordinator_post = delayed
+        r = self.client("asha@example.com").post(self.url(did, "/approve"))
+        self.assertEqual((r.status_code, r.json()["error"]), (409, "ALREADY_STARTED"))
+        paths = [c[1] for c in self.coordinator.calls]
+        self.assertFalse(any(p.endswith("/activate") for p in paths))
+        self.assertTrue(paths[-1].endswith("/cancel"))
+        with Session(self.engine) as s:
+            self.assertEqual(s.get(PaymentOrder, order_id).job_id, winner)
 
     def test_approving_twice_starts_one_job(self):
         _, did, _ = self.in_review()
@@ -503,7 +575,8 @@ class Approving(Base):
         self.coordinator.down = False
         retry = c.post(self.url(did, "/approve"))
         self.assertEqual((retry.status_code, retry.json()["state"]), (201, "TRAINING"))
-        self.assertEqual(len([d for d in self.coordinator.calls if d[1] == "/jobs"]), 2)  # one refused by the outage, one real, no duplicate data set
+        self.assertEqual(len([d for d in self.coordinator.calls if d[0] == "PUT" and d[1].startswith("/datasets/")]), 2)  # one refused by the outage, one real, no duplicate data set
+        self.assertEqual(len([d for d in self.coordinator.calls if d[1] == "/jobs"]), 1)  # /jobs is only called once the dataset upload succeeds
         with Session(self.engine) as s:
             self.assertEqual(len(s.scalars(select(Dataset).where(Dataset.id == self.row(did).training_dataset_id)).all()), 1)
 
