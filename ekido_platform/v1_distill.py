@@ -441,10 +441,12 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
         owns_claim = (PaymentOrder.id == order_id, PaymentOrder.job_id == claim)
         try:
             content = data_lock.read_dataset(combined, wrapper)
+            dataset_sha256 = combined.sha256
+            org_id = order.org_id
             spec, policy = _training_job(order.quote, combined, content)
             budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
             session.rollback()  # The claim is durable. Release the read transaction before calling the Coordinator.
-            status, stored = post("PUT", f"/datasets/{combined.sha256}", content)
+            status, stored = post("PUT", f"/datasets/{dataset_sha256}", content)
             if status not in (200, 201):
                 detail = stored.get("detail") if isinstance(stored, dict) and isinstance(stored.get("detail"), str) else "the service refused it"
                 raise AccountError("JOB_REFUSED", "The training data could not be handed over: " + detail[:200], 502)
@@ -470,7 +472,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
             session.rollback()
             cancel_quietly(post, job_id)
             raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
-        session.add(JobOwner(job_id=job_id, org_id=order.org_id))
+        session.add(JobOwner(job_id=job_id, org_id=org_id))
         row.training_job_id = job_id
         if started is not None:
             row.state = TRAINING
