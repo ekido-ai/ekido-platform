@@ -8,12 +8,15 @@ Rules kept here:
 - **Nothing is charged.** The price is shown; test mode.
 - **Which phones did the work, or how many, is never shown.**
 - The device service is asked when somebody looks at a run. If it is down, the last known state is shown.
+- **A finished run gets a proof on the chain:** two hashes go to the Coordinator, which writes them with the jobs' proofs. Both are made again here
+  first, from the rows and answers this team has, so a proof can't say anything else than what the customer got.
 - **What a phone wrote is untrusted:** in the results file, an answer that a spreadsheet would run as a formula is made plain text.
 """
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -40,6 +43,7 @@ ACTIVE = (QUEUED, RUNNING)
 MODEL_ID, MODEL_NAME = "sample-product-descriptions", "Product descriptions (sample)"
 LABEL = "Writing product descriptions"  # what phone owners see
 PAISE_PER_1000_ROWS = 500
+PHONE_MILLI_PAISE_PER_ROW = 250  # what the device service pays a phone for a row; part of the terms
 GST_PERCENT = 18
 MAX_BYTES = 2_000_000
 MAX_TOKENS = 128  # the same as when the checkers score this kind of answer
@@ -48,7 +52,7 @@ QUOTE_HOURS = 24
 PREVIEW = 20
 LISTED = 50
 
-# (method, path, JSON body) -> (status, parsed JSON); raises OSError when the device service can't be reached.
+# (method, path, JSON body) -> (status, parsed JSON); raises OSError when the service can't be reached. The Coordinator's calls look the same.
 DevicesCall = Callable[[str, str, "dict | None"], "tuple[int, Any]"]
 
 
@@ -66,6 +70,8 @@ class BulkRun(Timestamped, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     running_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when the first answer was seen; for the time left
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    model_sha256: Mapped[str | None] = mapped_column(String(64))  # the model file it was started with; part of its proof
+    proof_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when the Coordinator took the run's proof
     rows: Mapped[list] = mapped_column(JSON, deferred=True)
     answers: Mapped[list | None] = mapped_column(JSON, deferred=True)  # set when the run ends: one per row, null where there is none
 
@@ -159,6 +165,23 @@ def results_csv(rows: list[str], answers: list[str | None]) -> str:
     return out.getvalue()
 
 
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def terms_hash(run_id: str, model_sha256: str, prompts: list[str]) -> str:
+    """The same text as `core/src/proof.rs` in ekido-devices."""
+    head = ["ekido-bulk-terms/v1", run_id, model_sha256, str(MAX_TOKENS), str(PHONE_MILLI_PAISE_PER_ROW)]
+    return _sha256("\n".join(head + [_sha256(p) for p in prompts]))
+
+
+def verdict_hash(run_id: str, receipts: list[dict], answers: list[str]) -> str:
+    """The same text as `core/src/proof.rs` in ekido-devices."""
+    lines = [" ".join([r["device_id"], r["public_key"], r["piece_id"], str(r["time"]), r["nonce"], r["signature"], r["body_sha256"],
+                       "accepted" if r["accepted"] else "rejected", str(r["milli_paise"])]) for r in receipts]
+    return _sha256("\n".join(["ekido-bulk-verdict/v1", run_id, str(len(receipts)), *lines, *(_sha256(a) for a in answers)]))
+
+
 def _iso(moment: datetime | None) -> str | None:
     return accounts._aware(moment).strftime("%Y-%m-%dT%H:%M:%SZ") if moment else None
 
@@ -185,7 +208,7 @@ def erase_bulk_runs(session: Session, org_id: str) -> None:
     session.execute(delete(BulkRun).where(BulkRun.org_id == org_id))
 
 
-def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall, model: SampleModel) -> APIRouter:
+def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall, model: SampleModel, coordinator: DevicesCall) -> APIRouter:
     router = APIRouter(prefix="/v1/orgs/{org_id}/bulk-runs", tags=["bulk runs"])
     switched_on = bool(model.sha256 and model.bytes and model.url)
 
@@ -256,6 +279,25 @@ def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall,
                 return False
         return True
 
+    def hand_over(session: Session, run: BulkRun) -> None:
+        """Gives a finished run's proof to the Coordinator, once. If that fails, the next look at the run tries again; the run itself is fine."""
+        if run.status != DONE or run.proof_sent_at is not None:
+            return
+        try:
+            proof = ask("GET", f"/internal/runs/{run.id}/proof")
+            prompts = [bulk_samples.prompt(row) for row in run.rows]
+            if (proof["terms_hash"], proof["verdict_hash"]) != (terms_hash(run.id, run.model_sha256, prompts), verdict_hash(run.id, proof["receipts"], run.answers)):
+                log.error("the proof of run %s doesn't match what the customer got; it was not sent", run.id)
+                return
+            status, _ = coordinator("PUT", f"/bulk-proofs/{run.id}", {k: proof[k] for k in ("terms_hash", "verdict_hash", "milli_paise")})
+        except (AccountError, OSError, KeyError, TypeError):
+            log.warning("the proof of run %s could not be handed over yet", run.id)
+            return
+        if status == 200:
+            change(session, run, (DONE,), proof_sent_at=utcnow())
+        else:
+            log.warning("the Coordinator answered %s to the proof of run %s", status, run.id)
+
     def preview(run: BulkRun) -> list[dict]:
         if not run.rows_done:
             return []
@@ -310,7 +352,28 @@ def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall,
     def one(org_id: str, run_id: str, _: Principal = Depends(member), session: Session = Depends(db)) -> dict[str, Any]:
         run = own(session, org_id, run_id)
         reachable = refresh(session, run)
+        hand_over(session, run)
         return view(run, preview(run) if reachable else [])
+
+    @router.get("/{run_id}/proof")
+    def proof(org_id: str, run_id: str, _: Principal = Depends(member), session: Session = Depends(db)) -> dict[str, Any]:
+        """Hashes, and where they are on the chain. `waiting` until the batch with this run is written."""
+        run = own(session, org_id, run_id)
+        refresh(session, run)
+        if run.status != DONE:
+            raise AccountError("NOT_READY", "A run has a proof when it is done.", 409)
+        hand_over(session, run)
+        if run.proof_sent_at is None:
+            return {"status": "waiting"}
+        try:
+            status, found = coordinator("GET", f"/bulk-proofs/{run.id}", None)
+        except OSError:
+            raise AccountError("UNAVAILABLE", "Try again in a minute.", 503) from None
+        if status != 200 or not isinstance(found, dict):
+            raise AccountError("UNAVAILABLE", "Try again in a minute.", 503)
+        if found["batch"]["status"] != "ANCHORED":
+            return {"status": "waiting"}
+        return {"status": "anchored", **{k: found[k] for k in ("record", "index", "tree_size", "path", "batch")}}
 
     @router.post("/{run_id}/start")
     def start(org_id: str, run_id: str, _: Principal = Depends(member), session: Session = Depends(db)) -> dict[str, Any]:
@@ -319,7 +382,7 @@ def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall,
         if run.status == QUOTED:
             ask("POST", "/internal/runs", {"run_id": run.id, "label": LABEL, "model": model.model_dump(), "max_tokens": MAX_TOKENS,
                                            "prompts": [bulk_samples.prompt(row) for row in run.rows]})
-            if not change(session, run, (QUOTED,), status=QUEUED, started_at=utcnow()) and run.status == CANCELLED:
+            if not change(session, run, (QUOTED,), status=QUEUED, started_at=utcnow(), model_sha256=model.sha256) and run.status == CANCELLED:
                 ask("POST", f"/internal/runs/{run.id}/cancel")  # cancelled while it was being started
         if run.status not in ACTIVE:
             raise AccountError("NOT_READY", "This run has already ended.", 409)

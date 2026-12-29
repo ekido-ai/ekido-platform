@@ -13,17 +13,20 @@ from sqlalchemy.orm import Session
 from ekido_platform import bulk_samples
 from ekido_platform.main import Settings, create_app
 from ekido_platform.models import utcnow
-from ekido_platform.v1_bulk_runs import BulkRun, erase_bulk_runs, results_csv, safe_cell
+from ekido_platform.v1_bulk_runs import BulkRun, erase_bulk_runs, results_csv, safe_cell, terms_hash, verdict_hash
 
 SITE = "https://ekido.example"
 MODEL = "sample-product-descriptions"
+# The same receipt and hashes are in ekido-devices, core/src/proof.rs: both sides must agree on every byte.
+RECEIPT = {"device_id": "d1", "public_key": "KEY", "piece_id": "p1", "time": 1798560000, "nonce": "0123456789abcdef0123456789abcdef", "signature": "SIG",
+           "body_sha256": "b" * 64, "accepted": True, "milli_paise": 1250}
 
 
 class FakeDevices:
     """Rows are answered when a test says so."""
 
     def __init__(self):
-        self.runs, self.down, self.calls = {}, False, []
+        self.runs, self.down, self.calls, self.lies = {}, False, [], {}
 
     def __call__(self, method, path, body=None):
         self.calls.append((method, path))
@@ -38,6 +41,11 @@ class FakeDevices:
             return 404, {"error": "NOT_FOUND", "detail": ""}
         if rest == "cancel" and run["status"] == "running":
             run["status"] = "cancelled"
+        if rest == "proof":
+            prompts = run["body"]["prompts"]
+            answers = [f"about {p[-20:]}" for p in prompts]
+            return 200, {"run_id": run_id, "terms_hash": terms_hash(run_id, run["body"]["model"]["sha256"], prompts), "verdict_hash": verdict_hash(run_id, [RECEIPT], answers),
+                         "milli_paise": {"d1": 1250}, "receipts": [RECEIPT], **self.lies}
         if rest.startswith("answers"):
             limit = int(rest.partition("=")[2] or 5000)
             return 200, {"answers": [{"index": i, "answer": f"about {p[-20:]}"} for i, p in enumerate(run["body"]["prompts"][:min(limit, run["done"])])]}
@@ -51,6 +59,23 @@ class FakeDevices:
         self.runs[run_id].update(done=rows, status=status, error=error)
 
 
+class FakeCoordinator:
+    def __init__(self):
+        self.proofs, self.down, self.puts, self.anchored = {}, False, 0, False
+
+    def __call__(self, method, path, body=None):
+        if self.down:
+            raise OSError("down")
+        run_id = path.removeprefix("/bulk-proofs/")
+        if method == "PUT":
+            self.puts += 1
+            self.proofs[run_id] = body
+        if not self.anchored:
+            return 200, {"batch": {"status": "WAITING"}}
+        return 200, {"record": {"job_id": run_id, "terms_hash": self.proofs[run_id]["terms_hash"]}, "index": 0, "tree_size": 1, "path": [],
+                     "batch": {"root": "0x1", "count": 1, "status": "ANCHORED", "tx_hash": "0x2", "onchain_id": 0}}
+
+
 def file(rows, header=bulk_samples.INPUT_COLUMN):
     return "\n".join([header, *(f'"{row}"' for row in rows)]) + "\n"
 
@@ -59,6 +84,7 @@ class BulkRuns(unittest.TestCase):
     def setUp(self):
         self.app = self.make_app(bulk_model_sha256="a" * 64, bulk_model_bytes=5, bulk_model_url="https://example.com/m.gguf")
         self.devices = self.app.state.devices_call = FakeDevices()
+        self.coordinator = self.app.state.coordinator_post = FakeCoordinator()
         self.client = TestClient(self.app, headers={"Origin": SITE})
         self.org = self.team("asha@example.com")
         self.base = f"/v1/orgs/{self.org}/bulk-runs"
@@ -125,6 +151,43 @@ class BulkRuns(unittest.TestCase):
         self.get(run_id)
         self.assertEqual(self.devices.calls, [], "a finished run is kept here")
         self.assertEqual([r["run_id"] for r in self.client.get(self.base).json()["runs"]], [run_id])
+
+    def test_a_finished_run_gets_a_proof_on_the_chain_once(self):
+        run = self.started(10)
+        self.refused(self.client.get(f"{self.base}/{run}/proof"), 409, "NOT_READY")
+        self.devices.answer(run, 10, "done")
+        for _ in range(3):
+            self.get(run)
+        self.assertEqual((self.coordinator.puts, set(self.coordinator.proofs[run])), (1, {"terms_hash", "verdict_hash", "milli_paise"}))
+        self.assertEqual(self.client.get(f"{self.base}/{run}/proof").json(), {"status": "waiting"})
+        self.coordinator.anchored = True
+        answer = self.client.get(f"{self.base}/{run}/proof")
+        self.assertEqual((answer.json()["status"], answer.json()["batch"]["tx_hash"]), ("anchored", "0x2"))
+        self.assertNotIn("d1", answer.text)  # never which phone
+
+    def test_a_proof_that_does_not_match_the_results_is_not_sent(self):
+        run = self.started(10)
+        self.devices.answer(run, 10, "done")
+        for lie in ({"terms_hash": "c" * 64}, {"verdict_hash": "c" * 64}, {"receipts": [{**RECEIPT, "accepted": False}]}, {"receipts": []}, {"receipts": None}):
+            with self.subTest(lie=lie):
+                self.devices.lies = lie
+                self.assertEqual(self.get(run)["status"], "done")
+                self.assertEqual(self.client.get(f"{self.base}/{run}/proof").json(), {"status": "waiting"})
+        self.assertEqual(self.coordinator.puts, 0)
+
+    def test_a_proof_waits_until_the_coordinator_is_back(self):
+        run = self.started(10)
+        self.devices.answer(run, 10, "done")
+        self.coordinator.down = True
+        self.assertEqual(self.get(run)["status"], "done")
+        self.assertEqual(self.client.get(f"{self.base}/{run}/results.csv").status_code, 200)
+        self.coordinator.down = False
+        self.get(run)
+        self.assertEqual(self.coordinator.puts, 1)
+
+    def test_both_sides_make_the_same_hashes(self):
+        self.assertEqual(terms_hash("r1", "a" * 64, ["one", "दो"]), "530501cb14cb980718588fbf0ebc47f69de03ec84b5bad8820588aea9de6f657")
+        self.assertEqual(verdict_hash("r1", [RECEIPT, {**RECEIPT, "accepted": False, "milli_paise": 0}], ["x", "यह"]), "19a29dd8e616188812d627544565f2c261f18ebaad154f6ec60a51777a467543")
 
     def test_the_time_left_comes_from_the_speed_so_far(self):
         run_id = self.started(100)
