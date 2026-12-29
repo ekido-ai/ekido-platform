@@ -5,6 +5,9 @@ a team through `job_owners`, which keeps the job's ID as a plain string (the job
 
 Secrets are never stored: login links, sessions and API keys are random tokens kept only as SHA-256 hashes, and
 looked up by that hash. They have 256 bits of entropy, so a fast hash is the right tool (no password stretching).
+
+The six digits in a sign-in email are the exception: they are few enough to guess. So they work only together with the
+address, once, for 15 minutes, only from the newest email, and stop after CODE_TRIES wrong tries. The link goes on working.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func, select
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func, select, update
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .models import Base, Timestamped, User, utcnow
@@ -23,6 +26,7 @@ from .models import Base, Timestamped, User, utcnow
 LOGIN_TOKEN_TTL = timedelta(minutes=15)
 SESSION_TTL = timedelta(days=30)
 LOGIN_LINKS_PER_HOUR = 5
+CODE_TRIES = 5  # wrong guesses at one emailed code; with the links an hour, at most 25 guesses in a million an hour for one address
 ROLES = ("owner", "admin", "member")
 KEY_SCOPES = ("jobs", "models.predict", "models.read")
 EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,253}\.[^@\s]{2,}$")
@@ -63,6 +67,8 @@ class LoginToken(Timestamped, Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    code_hash: Mapped[str | None] = mapped_column(String(64))  # an invite has no code
+    code_tries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class WebSession(Timestamped, Base):
@@ -196,13 +202,47 @@ def start_login(session: Session, email: str, now: datetime | None = None, purpo
     return token
 
 
+def add_code(session: Session, token: str) -> str:
+    """Six digits that work instead of this token's link, for the app: there, typing them is easier than bringing a link over."""
+    row = session.scalar(select(LoginToken).where(LoginToken.token_hash == _hash(token)))
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    row.code_hash = _hash(f"{row.id}:{code}")
+    session.commit()
+    return code
+
+
+def finish_login_with_code(session: Session, email: str, code: str, now: datetime | None = None) -> tuple[User, str]:
+    """The same as finish_login, with the address and the code from the newest sign-in email to it."""
+    now = now or utcnow()
+    wrong = AccountError("CODE_INVALID", "This code is wrong or has expired. Check the newest email, or ask for a new one.", 401)
+    row = session.scalar(
+        select(LoginToken).where(LoginToken.email == normalise_email(email), LoginToken.code_hash.is_not(None)).order_by(LoginToken.created_at.desc()).limit(1)
+    )
+    if row is None or row.used_at is not None or _aware(row.expires_at) <= now:
+        raise wrong
+    # Counted, and saved, before the code is looked at: guesses sent side by side can't get more tries than one after the other.
+    counted = session.execute(update(LoginToken).where(LoginToken.id == row.id, LoginToken.code_tries < CODE_TRIES).values(code_tries=LoginToken.code_tries + 1))
+    session.commit()
+    if counted.rowcount != 1:
+        raise AccountError("CODE_LOCKED", "Too many wrong codes. Ask for a new email, or use the link in this one.", 429)
+    if not secrets.compare_digest(row.code_hash, _hash(f"{row.id}:{code or ''}")):
+        raise wrong
+    return _use_login(session, row, now)
+
+
 def finish_login(session: Session, token: str, now: datetime | None = None) -> tuple[User, str]:
     """Uses a sign-in token once. Creates the user on first sign-in. Returns the user and a new session token."""
     now = now or utcnow()
     row = session.scalar(select(LoginToken).where(LoginToken.token_hash == _hash(token or "")))
     if row is None or row.used_at is not None or _aware(row.expires_at) <= now:
         raise AccountError("LINK_INVALID", "This sign-in link has expired or was already used. Ask for a new one.", 401)
-    row.used_at = now
+    return _use_login(session, row, now)
+
+
+def _use_login(session: Session, row: LoginToken, now: datetime) -> tuple[User, str]:
+    # Only one of two requests that arrive together can use it.
+    if session.execute(update(LoginToken).where(LoginToken.id == row.id, LoginToken.used_at.is_(None)).values(used_at=now)).rowcount != 1:
+        raise AccountError("LINK_INVALID", "This sign-in link has expired or was already used. Ask for a new one.", 401)
     address = session.scalar(select(UserEmail).where(UserEmail.email == row.email))
     if address is None:
         user = User()
