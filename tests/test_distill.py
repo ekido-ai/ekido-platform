@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -17,7 +18,7 @@ from ekido_platform.accounts import JobOwner
 from ekido_platform.main import Settings, create_app
 from ekido_platform.payments import PaymentOrder
 from ekido_platform.v1_datasets import Dataset, Quote, split_rows
-from ekido_platform.v1_distill import Distillation
+from ekido_platform.v1_distill import Distillation, sweep_stuck_generations
 
 TOKEN = "internal-token"
 H = {"X-Internal-Token": TOKEN}
@@ -100,10 +101,12 @@ def jsonl(rows):
 
 
 class Base(unittest.TestCase):
+    OFFERED = "ticket-sorter-hinglish, review-sentiment"
+
     def setUp(self):
         tmp = tempfile.mkdtemp()
         self.app = create_app(Settings(database_url=f"sqlite:///{os.path.join(tmp, 'p.db')}", _env_file=None, email_sender="log", site_url="https://ekido.example",
-                                       cors_origins=["https://ekido.example"], session_cookie_secure=False, internal_token=TOKEN,
+                                       cors_origins=["https://ekido.example"], session_cookie_secure=False, internal_token=TOKEN, few_examples_recipes=self.OFFERED,
                                        razorpay_key_id="rzp_test_abc", razorpay_key_secret="s", razorpay_webhook_secret="w"))
         self.engine = self.app.state.engine
         self.razorpay = FakeRazorpay()
@@ -196,7 +199,7 @@ class Starting(Base):
         self.assertTrue(quote["distill"])
         self.assertGreater(quote["distillation_paise"], 0)
         self.assertGreater(quote["training_paise"], 0)
-        self.assertEqual(quote["plan"]["generated_rows"], 970)
+        self.assertGreaterEqual(quote["plan"]["generated_rows"], 600)  # 20 for each of the 30 seeds; core before v0.4.8 quotes 970
 
     def test_asking_for_the_same_quote_twice_in_one_second_returns_the_same_quote_and_never_another_teams(self):
         from unittest.mock import patch
@@ -234,16 +237,45 @@ class Starting(Base):
         self.assertEqual(self.start(paid, org=other, email="ravi@example.com").status_code, 404)  # his team, her order
         self.assertEqual(self.coordinator.calls, [])
 
-    def test_a_coordinator_that_refuses_or_is_down_leaves_nothing_behind_and_the_order_can_try_again(self):
+    def test_a_coordinator_that_is_down_leaves_nothing_behind_and_the_order_can_try_again(self):
         order_id, _ = self.paid_order()
-        for arrange, status in ((lambda: self.coordinator.refuse.add("/distillations"), 422), (lambda: setattr(self.coordinator, "down", True), 503)):
-            arrange()
-            self.assertEqual(self.start(order_id).status_code, status)
-            with Session(self.engine) as s:
-                self.assertEqual(s.scalars(select(Distillation)).all(), [])
-        self.coordinator.refuse.clear()
+        self.coordinator.down = True
+        self.assertEqual(self.start(order_id).status_code, 503)
+        with Session(self.engine) as s:
+            self.assertEqual(s.scalars(select(Distillation)).all(), [])
+        self.assertEqual((self.order_status(order_id), self.razorpay.refunds), ("HELD", []))
         self.coordinator.down = False
         self.assertEqual(self.start(order_id).status_code, 201)
+
+    def test_a_final_no_from_the_coordinator_gives_the_money_back_at_once(self):
+        order_id, quote = self.paid_order()
+        self.coordinator.refuse.add("/distillations")
+        r = self.start(order_id)
+        self.assertEqual((r.status_code, r.json()["state"]), (201, "FAILED"))
+        self.assertIn("no device can run this", r.json()["reason"])
+        self.assertEqual((self.order_status(order_id), [amount for _, amount in self.razorpay.refunds]), ("REFUNDED", [quote["total_paise"]]))
+        self.coordinator.refuse.clear()
+        self.assertEqual(self.start(order_id).status_code, 409)  # a refunded order starts nothing
+        self.assertEqual(len(self.razorpay.refunds), 1)
+
+    def test_when_that_refund_fails_the_sweep_pays_it_back_later(self):
+        order_id, _ = self.paid_order()
+        self.coordinator.refuse.add("/distillations")
+        self.razorpay.refund_fails = True
+        self.assertGreaterEqual(self.start(order_id).status_code, 500)
+        self.assertEqual(self.order_status(order_id), "HELD")
+        self.razorpay.refund_fails = False
+        with Session(self.engine) as s:
+            sweep_stuck_generations(s, self.app.state.payment_rail, older_than=timedelta(hours=6))
+        self.assertEqual((self.order_status(order_id), len(self.razorpay.refunds)), ("REFUNDED", 1))
+
+    def test_the_team_finds_its_sets_again_and_nobody_else_does(self):
+        order_id, _ = self.paid_order()
+        did = self.start(order_id).json()["distillation_id"]
+        listed = self.client("asha@example.com").get(f"/v1/orgs/{self.org}/distillations")
+        self.assertEqual([(d["distillation_id"], d["state"], d["recipe_id"]) for d in listed.json()], [(did, "GENERATING", "ticket-sorter-hinglish")])
+        self.assertNotIn("sample", listed.json()[0])
+        self.assertEqual(self.client("ravi@example.com").get(f"/v1/orgs/{self.org}/distillations").status_code, 404)
 
     def test_only_owners_and_admins_start(self):
         order_id, _ = self.paid_order()
