@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -52,6 +52,23 @@ class BatchUsageItem(BaseModel):
 class FinishBatch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     items: list[BatchUsageItem] = Field(min_length=1, max_length=32)
+
+
+class SweepReservations(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    older_than_seconds: int = Field(default=600, ge=60, le=86_400)
+
+
+def reap_stale_reservations(session: Session, *, older_than_seconds: int = 600) -> int:
+    """Marks orphaned `pending` inference reservations (e.g. after a router crash) as `error`. Idempotent."""
+    cutoff = utcnow() - timedelta(seconds=older_than_seconds)
+    result = session.execute(
+        update(InferenceUsage)
+        .where(InferenceUsage.status == "pending", InferenceUsage.created_at <= cutoff)
+        .values(status="error", input_tokens=None, output_tokens=None, latency_ms=0)
+    )
+    session.commit()
+    return int(result.rowcount or 0)
 
 
 def allowed_engine_hosts(value: str) -> frozenset[str]:

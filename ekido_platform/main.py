@@ -165,6 +165,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         app.state.plans = PlansService(rail.gateway, {"starter": settings.razorpay_plan_starter, "business": settings.razorpay_plan_business})
         rail.on_subscription_event = app.state.plans.sync_subscription
     app.include_router(build_payments_router(engine, rail))
+    from .v1_plans import build_plans_router
+
+    app.include_router(build_plans_router(engine, principal, lambda: getattr(app.state, "plans", None)))
 
     from .invoices import Party
     from .v1_invoices import build_invoices_router

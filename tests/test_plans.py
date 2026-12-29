@@ -478,5 +478,57 @@ class WebhookTests(Base):
         self.assertEqual(bare.handle_webhook(self.session, raw, hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest(), "e"), "ignored")
 
 
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        import re
+        from fastapi.testclient import TestClient
+
+        self.app = create_app(Settings(database_url="sqlite://", _env_file=None, email_sender="log", site_url="https://ekido.example",
+                                       cors_origins=["https://ekido.example"], session_cookie_secure=False))
+        self.gateway = FakeSubscriptions()
+        self.clock = START
+        self.service = PlansService(self.gateway, {"starter": "plan_rzp_starter", "business": "plan_rzp_business"}, now=lambda: self.clock)
+        self.app.state.plans = self.service
+        self.client = TestClient(self.app)
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING") as logs:
+            self.client.post("/v1/auth/email/start", json={"email": "asha@example.com"})
+        token = re.search(r"token=([\w-]+)", logs.output[-1]).group(1)
+        self.assertEqual(self.client.post("/v1/auth/email/verify", json={"token": token}).status_code, 200)
+        self.org = self.client.post("/v1/orgs", json={"name": "Asha"}).json()["org_id"]
+
+    def test_public_catalogue_lists_plans_and_tier_prices(self):
+        from fastapi.testclient import TestClient
+
+        r = TestClient(self.app).get("/v1/plans")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["prices_provisional"])
+        self.assertEqual([p["id"] for p in body["plans"]], ["free", "starter", "business"])
+        self.assertEqual([t["tier"] for t in body["job_tiers"]], ["small", "medium", "large"])
+
+    def test_subscribe_change_cancel_and_status(self):
+        base = f"/v1/orgs/{self.org}/plan"
+        self.assertEqual(self.client.get(base).json()["plan"], "free")
+        sub = self.client.post(f"{base}/subscribe", json={"plan": "starter"})
+        self.assertEqual((sub.status_code, sub.json()["status"]), (201, PENDING))
+        sid = sub.json()["subscription_id"]
+        self.gateway.charge(sid, START)
+        with Session(self.app.state.engine) as s:
+            self.service.sync_subscription(s, sid)
+        self.assertEqual(self.client.get(base).json()["plan"], "starter")
+        changed = self.client.post(f"{base}/change", json={"plan": "business"})
+        self.assertEqual((changed.status_code, changed.json()["plan"]), (200, "business"))
+        cancelled = self.client.post(f"{base}/cancel")
+        self.assertEqual((cancelled.status_code, cancelled.json()["cancel_at_period_end"]), (200, True))
+
+    def test_unconfigured_writes_fail_closed_and_reads_show_free(self):
+        self.app.state.plans = None
+        base = f"/v1/orgs/{self.org}/plan"
+        self.assertEqual((self.client.get(base).status_code, self.client.get(base).json()["plan"]), (200, "free"))
+        for tail, body in (("/subscribe", {"plan": "starter"}), ("/change", {"plan": "business"}), ("/cancel", None)):
+            r = self.client.post(base + tail, **({"json": body} if body is not None else {}))
+            self.assertEqual((r.status_code, r.json()["error"]), (503, "PAYMENTS_UNAVAILABLE"))
+
+
 if __name__ == "__main__":
     unittest.main()

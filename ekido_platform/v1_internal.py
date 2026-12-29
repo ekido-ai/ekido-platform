@@ -23,9 +23,8 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
-from . import data_lock, privacy
+from . import data_lock, privacy, v1_distill, v1_inference_authority
 from .payments import PaymentError, PaymentOrder, RazorpayRail
-from . import v1_distill
 
 
 class LinkJob(BaseModel):
@@ -119,6 +118,12 @@ def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRai
         from datetime import timedelta
 
         return v1_distill.sweep_stuck_generations(session, rail, older_than=timedelta(minutes=(body or v1_distill.SweepBody()).older_than_minutes))
+
+    @router.post("/inference/sweep", dependencies=[Depends(guard)])
+    def inference_sweep(body: v1_inference_authority.SweepReservations | None = None, session: Session = Depends(db)) -> dict[str, Any]:
+        """For a timer: mark orphaned `pending` inference usage reservations as `error`."""
+        secs = (body or v1_inference_authority.SweepReservations()).older_than_seconds
+        return {"reaped": v1_inference_authority.reap_stale_reservations(session, older_than_seconds=secs)}
 
     @router.get("/payments/jobs/{job_id}", dependencies=[Depends(guard)])
     def job_order(job_id: str, session: Session = Depends(db)) -> dict[str, Any]:

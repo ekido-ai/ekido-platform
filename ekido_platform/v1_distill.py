@@ -32,7 +32,6 @@ import hashlib
 import json
 import re
 import secrets
-import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Callable
@@ -44,6 +43,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, Session, defer, mapped_column
 
 from ekido_core import distill_contract
+from ekido_core.job_states import JobState
 from ekido_core.recipes import recipe
 
 from . import accounts, data_lock
@@ -51,7 +51,7 @@ from .accounts import AccountError, JobOwner, Principal
 from .models import Base, Timestamped, utcnow
 from .payments import HELD, PaymentError, PaymentOrder
 from .v1_datasets import Dataset, Quote, dataset_bytes, recipe_job, split_rows
-from .v1_jobs import cancel_quietly, create_paid_job
+from .v1_jobs import activate_linked_job, activate_new_job, cancel_quietly, claim_marker, create_paid_job, is_stale_claim, job_state, release_claim, uncertain_error
 
 GENERATING, REVIEW, APPROVED, TRAINING, REJECTED, FAILED = "GENERATING", "REVIEW", "APPROVED", "TRAINING", "REJECTED", "FAILED"
 SAMPLE_SIZE = 20
@@ -59,8 +59,8 @@ MAX_REGENERATIONS = 1
 SUGGEST_REGENERATE_ABOVE = 0.25
 MAX_GENERATED_ROWS = 20_000
 
-# (method, path, JSON body) -> (status, parsed JSON); raises OSError when the Coordinator cannot be reached.
-CoordinatorPost = Callable[[str, str, "dict | None"], "tuple[int, Any]"]
+# (method, path, JSON or raw bytes body) -> (status, parsed JSON); raises OSError when the Coordinator cannot be reached.
+CoordinatorPost = Callable[[str, str, "dict | bytes | None"], "tuple[int, Any]"]
 
 
 class Distillation(Timestamped, Base):
@@ -418,45 +418,70 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
         return view(row)
 
     def _start_training(session: Session, row: Distillation, order: PaymentOrder, combined: Dataset, post: CoordinatorPost) -> str:
-        """The same claim, budget and link as a normal paid job (`v1_jobs`), on the approved training set."""
-        claim = "claim-" + uuid.uuid4().hex[:28]  # the order must still be paid for and have no job: one paid order, one job
+        """The same claim, dataset handover, budget and activation rules as a normal paid job (`v1_jobs`), on the approved training set."""
         if order is None or order.status != HELD:  # refunded (or never paid) while the examples were under review
             raise AccountError("NOT_PAID", "This order isn't paid any more, so no training can start from it.", 409)
-        taken = session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id, PaymentOrder.job_id.is_(None), PaymentOrder.status == HELD)
+        order_id = order.id
+        if order.job_id and not order.job_id.startswith("claim-"):
+            if row.training_job_id != order.job_id:
+                raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
+            job_id = order.job_id
+            session.rollback()
+            # An earlier request may have started it without hearing back. Then only our own state is behind.
+            if job_state(post, job_id)[1] in (None, JobState.OPEN, JobState.CANCELLED):
+                activate_linked_job(post, job_id)
+            row.state = TRAINING
+            session.commit()
+            return job_id
+        if is_stale_claim(order.job_id):  # a request that died after claiming left this behind; let the customer try again
+            release_claim(session, order_id, order.job_id)
+        claim = claim_marker()  # timestamped claim so a crashed request can be recovered safely: one paid order, one job
+        taken = session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id, PaymentOrder.job_id.is_(None), PaymentOrder.status == HELD)
                                 .values(job_id=claim))
         session.commit()
         if taken.rowcount != 1:
             raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
-
-        def release() -> None:
-            session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id, PaymentOrder.job_id == claim).values(job_id=None))
-            session.commit()
-
-        job_id = None
+        owns_claim = (PaymentOrder.id == order_id, PaymentOrder.job_id == claim)
         try:
-            spec, policy = _training_job(order.quote, combined, data_lock.read_dataset(combined, wrapper))
+            content = data_lock.read_dataset(combined, wrapper)
+            dataset_sha256 = combined.sha256
+            org_id = order.org_id
+            spec, policy = _training_job(order.quote, combined, content)
             budget = (Decimal(order.quote["provider_budget_paise"]) / 100).quantize(Decimal("0.000001"))
-            session.rollback()  # The claim is durable. Release the read transaction before activation.
+            session.rollback()  # The claim is durable. Release the read transaction before calling the Coordinator.
+            status, stored = post("PUT", f"/datasets/{dataset_sha256}", content)
+            if status not in (200, 201):
+                detail = stored.get("detail") if isinstance(stored, dict) and isinstance(stored.get("detail"), str) else "the service refused it"
+                raise AccountError("JOB_REFUSED", "The training data could not be handed over: " + detail[:200], 502)
             status, created = create_paid_job(post, {"workload": spec, "policy": policy, "budget_usdc": str(budget), "deadline_seconds": 86_400})
             if status not in (200, 201) or not isinstance(created, dict) or not created.get("job_id"):
                 raise AccountError("JOB_REFUSED", "The training job could not be created.", 422 if status in (400, 422) else 502)
             job_id = created["job_id"]
-            status, _ = post("POST", f"/jobs/{job_id}/activate", None)
-            if status != 200:
-                post("POST", f"/jobs/{job_id}/cancel", None)
-                raise AccountError("JOB_REFUSED", "The training job could not be started.", 422 if status in (400, 409, 422) else 502)
-        except OSError:
-            if job_id is not None:
+            # A slow request may have outlived its claim. Don't activate a second job.
+            current = session.scalar(select(PaymentOrder.id).where(*owns_claim))
+            session.rollback()
+            if current is None:
                 cancel_quietly(post, job_id)
-            release()
+                raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
+        except OSError:
+            release_claim(session, order_id, claim)
             raise AccountError("UNAVAILABLE", "The training service is not reachable. Nothing was charged again; try again.", 503) from None
         except AccountError:
-            release()
+            release_claim(session, order_id, claim)
             raise
-        session.add(JobOwner(job_id=job_id, org_id=order.org_id))
-        session.execute(update(PaymentOrder).where(PaymentOrder.id == order.id).values(job_id=job_id))
-        row.training_job_id, row.state = job_id, TRAINING
+        started = activate_new_job(post, session, order_id, job_id, claim)
+        linked = session.execute(update(PaymentOrder).where(*owns_claim).values(job_id=job_id))
+        if linked.rowcount != 1:  # the claim changed during activation
+            session.rollback()
+            cancel_quietly(post, job_id)
+            raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
+        session.add(JobOwner(job_id=job_id, org_id=org_id))
+        row.training_job_id = job_id
+        if started is not None:
+            row.state = TRAINING
         session.commit()
+        if started is None:
+            raise uncertain_error()
         return job_id
 
     return router
