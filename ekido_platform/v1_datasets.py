@@ -30,6 +30,7 @@ from sqlalchemy import JSON, DateTime, ForeignKey, Integer, LargeBinary, String,
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from ekido_core import distill_contract
 from ekido_core.canonical import document_hash
 from ekido_core.job_spec import LLM_BASES, MODEL_REVISIONS, spec_problems
 from ekido_core.quotes import QuoteError, make_quote, verify_quote
@@ -89,10 +90,11 @@ class NewQuote(BaseModel):
     distill: bool = False  # ask for generated examples as well (the one quote then covers both steps)
 
 
-def recipe_view(r) -> dict[str, Any]:
+def recipe_view(r, few_examples: frozenset[str] = frozenset()) -> dict[str, Any]:
     source, target = r.columns
     return {"recipe_id": r.recipe_id, "title": r.title, "task": r.task, "columns": {"input": source, "answer": target},
-            "labels": list(r.labels), "metric": r.metric, "floor": r.floor, "quality_terms": r.plain_words(100).replace("100 ", "")}
+            "labels": list(r.labels), "metric": r.metric, "floor": r.floor, "quality_terms": r.plain_words(100).replace("100 ", ""),
+            "few_examples": r.recipe_id in few_examples}
 
 
 # An estimate asks for no sign-in, so it is cheap and answers every caller the same: it prices two row counts, stores nothing and signs
@@ -261,7 +263,7 @@ def recipe_job(quote: dict, dataset: Dataset, content: bytes) -> tuple[dict, dic
 
 
 def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Callable[[], Any] = lambda: None,
-                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = (), *, wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
+                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = (), *, few_examples: frozenset[str] = frozenset(), wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -270,13 +272,13 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
 
     @router.get("/recipes", tags=["recipes"])
     def recipes() -> list[dict[str, Any]]:
-        return [recipe_view(r) for r in RECIPES.values()]
+        return [recipe_view(r, few_examples) for r in RECIPES.values()]
 
     @router.get("/recipes/{recipe_id}", tags=["recipes"])
     def one_recipe(recipe_id: str) -> dict[str, Any]:
         if recipe_id not in RECIPES:
             raise AccountError("NOT_FOUND", "No such recipe.", 404)
-        return recipe_view(RECIPES[recipe_id])
+        return recipe_view(RECIPES[recipe_id], few_examples)
 
     estimate_limiter = EstimateLimiter(ESTIMATE_LIMIT, ESTIMATE_WINDOW)
 
@@ -322,6 +324,12 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
         dataset = session.get(Dataset, body.dataset_id)
         if dataset is None or dataset.org_id != org_id:
             raise AccountError("NOT_FOUND", "No such dataset.", 404)
+        if body.distill:  # refused here, before anyone pays for something that cannot start
+            if dataset.recipe_id not in few_examples:
+                raise AccountError("FEW_EXAMPLES_UNAVAILABLE", "Ekido can't write more examples for this task yet.", 409)
+            if dataset.train_rows > distill_contract.MAX_SEED_ROWS:
+                raise AccountError("TOO_MANY_SEEDS", f"Ekido writes more examples from at most {distill_contract.MAX_SEED_ROWS} training rows. "
+                                   "With this many, train on your own rows.", 422)
         try:
             quote = make_quote(recipe_id=dataset.recipe_id, base_model=body.base_model, train_rows=dataset.train_rows, test_rows=dataset.test_rows,
                                dataset_sha256=dataset.sha256, distill=body.distill, hosting_requests_per_month=body.hosting_requests_per_month)

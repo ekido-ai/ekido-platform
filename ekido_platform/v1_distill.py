@@ -8,6 +8,7 @@ module is the Platform's side of that flow; the Coordinator's side (placing the 
       -> (the Coordinator posts the rows to /internal/distillations/{id}/generated)
            rows pass the checks                                                                     REVIEW (20 random generated rows to look at)
            rows fail the checks, or the job fails                full refund                        FAILED
+      -> GET    .../distillations                               the newest sets of the team, without rows
       -> GET    .../distillations/{id}                          the state and, in REVIEW, the sample
       -> POST   .../distillations/{id}/remove                   mark sample rows wrong
       -> POST   .../distillations/{id}/regenerate               once: a new generation               GENERATING
@@ -55,6 +56,7 @@ from .v1_jobs import activate_linked_job, activate_new_job, cancel_quietly, clai
 
 GENERATING, REVIEW, APPROVED, TRAINING, REJECTED, FAILED = "GENERATING", "REVIEW", "APPROVED", "TRAINING", "REJECTED", "FAILED"
 SAMPLE_SIZE = 20
+LISTED = 20
 MAX_REGENERATIONS = 1
 SUGGEST_REGENERATE_ABOVE = 0.25
 MAX_GENERATED_ROWS = 20_000
@@ -334,11 +336,25 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
             raise AccountError("ALREADY_STARTED", "Example generation has already been started for this order.", 409) from None
         try:
             _start_generation(session, row, quote, dataset, coordinator, wrapper)
-        except AccountError:
-            session.rollback()
-            raise
+        except AccountError as exc:
+            if exc.status != 422:  # not reachable, or its own error: nothing is kept, so asking again can still work
+                session.rollback()
+                raise
+            # A final no. The customer has paid for something that will never start, so the money goes back now.
+            row.state, row.reason = FAILED, exc.detail[:200]
+            session.commit()
+            _refund(rail(), session, order.id, "example generation could not start")
+            return view(row)
         session.commit()
         return view(row)
+
+    @router.get("/orgs/{org_id}/distillations", tags=["jobs"])
+    def mine(org_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> list[dict[str, Any]]:
+        """The team's newest sets, so that a customer who closed the page finds the review again. No rows are in it."""
+        accounts.require_role(session, who, org_id, "owner", "admin", "member")
+        found = session.execute(select(Distillation, Dataset.recipe_id).join(Dataset, Dataset.id == Distillation.dataset_id).where(Distillation.org_id == org_id)
+                                .options(defer(Distillation.generated)).order_by(Distillation.created_at.desc()).limit(LISTED)).all()
+        return [{**view(row), "recipe_id": recipe_id, "created_at": row.created_at.isoformat()} for row, recipe_id in found]
 
     @router.get("/orgs/{org_id}/distillations/{distillation_id}", tags=["jobs"])
     def show(org_id: str, distillation_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
