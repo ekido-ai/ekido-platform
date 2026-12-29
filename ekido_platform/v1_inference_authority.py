@@ -10,6 +10,7 @@ import hmac
 import ipaddress
 import itertools
 import json
+import os
 import re
 import uuid
 from datetime import timedelta
@@ -86,9 +87,11 @@ def allowed_engine_hosts(value: str) -> frozenset[str]:
 def model_manifest(root: Path, model_id: str, allowed_hosts: frozenset[str] = frozenset()) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", model_id):
         raise ValueError("invalid model id")
-    target = (root / f"{model_id}.json").resolve()
-    target.relative_to(root)
-    with target.open("rb") as handle:
+    base = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(base, f"{model_id}.json"))  # follows links, so one can't lead out of the registry
+    if not target.startswith(base + os.sep):
+        raise ValueError("manifest is outside the registry")
+    with open(target, "rb") as handle:
         data = handle.read(16385)
     if len(data) > 16384:
         raise ValueError("manifest too large")

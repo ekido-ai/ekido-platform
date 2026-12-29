@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, localcontext
@@ -55,17 +56,15 @@ def _score(value: object, label: str) -> Decimal:
 
 
 def _evidence(root: Path, filename: str) -> tuple[dict, str, str]:
-    root = root.resolve()
     if not isinstance(filename, str) or not filename or Path(filename).is_absolute():
         raise SavingsError('evidence must be a relative JSON path')
-    path = (root / filename).resolve()
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        raise SavingsError('evidence is outside the allowed directory') from None
-    if path.suffix.lower() != '.json' or not path.is_file():
+    base = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(base, filename))
+    if not path.startswith(base + os.sep):
+        raise SavingsError('evidence is outside the allowed directory')
+    if not path.lower().endswith('.json') or not os.path.isfile(path):
         raise SavingsError('evidence must be an existing JSON file')
-    with path.open('rb') as handle:
+    with open(path, 'rb') as handle:
         data = handle.read(1_000_001)
     if len(data) > 1_000_000:
         raise SavingsError('evidence file is too large')
@@ -75,7 +74,7 @@ def _evidence(root: Path, filename: str) -> tuple[dict, str, str]:
         raise SavingsError('evidence is not valid JSON') from None
     if not isinstance(obj, dict):
         raise SavingsError('evidence must contain a JSON object')
-    return obj, relative.as_posix(), hashlib.sha256(data).hexdigest()
+    return obj, Path(path).relative_to(base).as_posix(), hashlib.sha256(data).hexdigest()
 
 
 def build_savings_report(*, evidence_root: Path, model_id: str, expected_requests: int,
