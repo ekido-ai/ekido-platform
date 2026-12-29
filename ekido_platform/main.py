@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     # Optional Valkey (or Redis) on this machine, for example redis://127.0.0.1:6379/0 (ticket #142). Empty: no cache. Never the
     # source of truth: if it is down, everything still works from Postgres.
     valkey_url: str = ""
+    # Bulk runs on phones: the device service (ekido-devices) and the model file phones download. With the model empty, no model is listed.
+    devices_url: str = "http://127.0.0.1:8030"
+    devices_token: str = Field(default="", repr=False)
+    bulk_model_sha256: str = ""
+    bulk_model_bytes: int = 0
+    bulk_model_url: str = ""
 
 
 def create_engine_for(database_url: str, settings: Settings | None = None) -> Engine:
@@ -110,7 +116,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     engine = engine or create_engine_for(settings.database_url, settings)
     # SQLite (tests): create the tables. Postgres: the schema belongs to the migrations in apps/platform/alembic,
     # which the service unit runs before it starts.
-    from . import payments, plans, privacy, v1_admin, v1_assistant, v1_datasets, v1_distill, v1_invoices  # noqa: F401  (register their tables before create_all)
+    from . import payments, plans, privacy, v1_admin, v1_assistant, v1_bulk_runs, v1_datasets, v1_distill, v1_invoices  # noqa: F401  (register their tables before create_all)
 
     if engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
@@ -197,6 +203,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     app.include_router(build_datasets_router(engine, principal, wrapper=wrapper, proxies=proxies, payment_rail=lambda: getattr(app.state, "payment_rail", None),
                                              razorpay_key_id=lambda: settings.razorpay_key_id if getattr(app.state, "payment_rail", None) else ""))
 
+    app.state.devices_call = v1_bulk_runs.devices_client(settings.devices_url, settings.devices_token)  # tests replace this
+    app.include_router(v1_bulk_runs.build_bulk_router(engine, principal, lambda *a: app.state.devices_call(*a), v1_bulk_runs.SampleModel(
+        sha256=settings.bulk_model_sha256, bytes=settings.bulk_model_bytes, url=settings.bulk_model_url)))
+
     app.include_router(build_invoices_router(engine, principal, seller=Party(settings.seller_name, (), settings.seller_gstin or None), test_mode=settings.invoice_test_mode))
 
     def export_payments(session, user_id, org_ids):
@@ -213,6 +223,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         rows = session.scalars(select(plans.TeamPlan).where(plans.TeamPlan.org_id.in_(org_ids or [""])))
         return [{"team": r.org_id, "plan": r.plan, "status": r.status, "period_end": r.period_end.isoformat() if r.period_end else None} for r in rows]
 
+    def export_bulk_runs(session, user_id, org_ids):
+        from sqlalchemy import select
+
+        rows = session.scalars(select(v1_bulk_runs.BulkRun).where(v1_bulk_runs.BulkRun.org_id.in_(org_ids or [""])).order_by(v1_bulk_runs.BulkRun.created_at))
+        return [{"run_id": r.id, "team": r.org_id, "file_name": r.file_name, "status": r.status, "rows": r.rows_total, "created_at": r.created_at.isoformat()} for r in rows]
+
     def erase_plans(session, org_id):
         """An erased team stops being billed: its subscription is cancelled at the end of the paid period, and its plan rows go.
         Payment orders and invoices stay (the law requires it) and hold no names or emails."""
@@ -224,7 +240,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         session.execute(delete(plans.PlanUsage).where(plans.PlanUsage.org_id == org_id))
         session.execute(delete(plans.TeamPlan).where(plans.TeamPlan.org_id == org_id))
 
-    app.include_router(build_privacy_router(engine, principal, on_erased=cache.forget_callers, exporters={"payments": export_payments, "plans": export_plans}, org_erasers=[erase_plans, v1_distill.erase_distillations],
+    app.include_router(build_privacy_router(engine, principal, on_erased=cache.forget_callers, exporters={"payments": export_payments, "plans": export_plans, "bulk_runs": export_bulk_runs}, org_erasers=[erase_plans, v1_distill.erase_distillations, v1_bulk_runs.erase_bulk_runs],
                                             job_checks=[privacy.refuse_while_jobs_run(lambda: app.state.coordinator_get)]))
     @app.exception_handler(AccountError)
     async def account_refused(_: Request, exc: AccountError):
