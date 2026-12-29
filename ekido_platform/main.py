@@ -205,7 +205,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
 
     app.state.devices_call = v1_bulk_runs.devices_client(settings.devices_url, settings.devices_token)  # tests replace this
     app.include_router(v1_bulk_runs.build_bulk_router(engine, principal, lambda *a: app.state.devices_call(*a), v1_bulk_runs.SampleModel(
-        sha256=settings.bulk_model_sha256, bytes=settings.bulk_model_bytes, url=settings.bulk_model_url)))
+        sha256=settings.bulk_model_sha256, bytes=settings.bulk_model_bytes, url=settings.bulk_model_url), lambda *a: app.state.coordinator_post(*a)))
 
     app.include_router(build_invoices_router(engine, principal, seller=Party(settings.seller_name, (), settings.seller_gstin or None), test_mode=settings.invoice_test_mode))
 
