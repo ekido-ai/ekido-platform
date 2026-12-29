@@ -225,6 +225,90 @@ class PayTests(Base):
         self.assertEqual(self.rail.handle_webhook(self.session, raw, sign(raw), "evt_retry"), "held")  # the retry works
 
 
+class LateCaptureTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.purchase = self.order()
+        self.purchase_id = self.purchase.id
+        self.expiry = datetime.fromisoformat(self.purchase.quote["expires_at"])
+        self.pid = self.gateway.pay(self.purchase.gateway_order_id)
+        self.payment = self.gateway.payments[self.pid]
+        self.payment["captured_at"] = int(self.expiry.timestamp()) + 601
+        self.entity = {"id": self.pid, "order_id": self.purchase.gateway_order_id}
+
+    def capture(self, key="late"):
+        return self.webhook("payment.captured", self.entity, key)
+
+    def test_gateway_capture_at_grace_boundary_wins_over_delivery_time(self):
+        self.payment["captured_at"] -= 1
+        with patch.object(payments, "utcnow", return_value=self.expiry + timedelta(days=1)):
+            self.capture()
+        self.assertEqual(self.purchase.status, HELD)
+        self.assertFalse(self.gateway.refunds)
+
+    def test_late_capture_is_refunded_once_even_with_different_event_ids(self):
+        self.capture()
+        self.assertEqual(self.purchase.status, REFUNDED)
+        self.assertEqual(self.capture(), "duplicate")
+        self.capture("again")
+        self.assertEqual(self.purchase.status, REFUNDED)
+        self.assertEqual(self.gateway.calls.count("refund_payment"), 1)
+        self.assertEqual([(kind, amount) for kind, _, amount in self.entries(self.purchase)],
+                         [("CAPTURE", self.purchase.amount_paise), ("REFUND", -self.purchase.amount_paise)])
+
+    def test_a_delayed_webhook_does_not_refund_someone_who_paid_on_time(self):
+        del self.payment["captured_at"]  # Razorpay may send only created_at
+        with patch.object(payments, "utcnow", return_value=self.expiry + timedelta(days=1)):
+            self.capture()
+        self.assertEqual(self.purchase.status, HELD)
+        self.assertFalse(self.gateway.refunds)
+
+    def test_without_a_capture_time_the_payments_creation_time_decides(self):
+        del self.payment["captured_at"]
+        self.payment["created_at"] = int(self.expiry.timestamp()) + 601
+        self.capture()
+        self.assertEqual(self.purchase.status, REFUNDED)
+
+    def test_same_webhook_can_resume_after_a_crash_before_refund(self):
+        with patch.object(self.rail, "refund", side_effect=RuntimeError("crash")), self.assertRaises(RuntimeError):
+            self.capture()
+        self.session.close()
+        self.assertEqual(self.session.get(PaymentOrder, self.purchase_id).status, NEEDS_REVIEW)
+        self.capture()
+        self.assertEqual(self.session.get(PaymentOrder, self.purchase_id).status, REFUNDED)
+        self.assertEqual(self.gateway.calls.count("refund_payment"), 1)
+
+    def test_reconciliation_recovers_a_crash_after_remote_refund(self):
+        original = self.gateway.refund_payment
+
+        def crash(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("crash")
+
+        with patch.object(self.gateway, "refund_payment", side_effect=crash), self.assertRaises(RuntimeError):
+            self.capture()
+        report = self.rail.reconcile(self.session, from_ts=0, to_ts=int(self.expiry.timestamp()) + 1000)
+        self.assertTrue(report.ok, report.as_dict())
+        self.assertEqual(self.purchase.status, REFUNDED)
+        self.capture()
+        self.assertEqual(self.gateway.calls.count("refund_payment"), 1)
+
+    def test_reconciliation_finds_a_late_capture_even_before_the_webhook_commit(self):
+        report = self.rail.reconcile(self.session, from_ts=0, to_ts=int(self.expiry.timestamp()) + 1000)
+        self.assertTrue(report.ok, report.as_dict())
+        self.assertEqual(self.purchase.status, REFUNDED)
+        self.capture()
+        self.assertEqual(self.gateway.calls.count("refund_payment"), 1)
+
+    def test_a_delayed_duplicate_cannot_reclassify_an_accepted_payment(self):
+        del self.payment["captured_at"]
+        self.capture()
+        with patch.object(payments, "utcnow", return_value=self.expiry + timedelta(days=1)):
+            self.capture("delayed")
+        self.assertEqual(self.purchase.status, HELD)
+        self.assertFalse(self.gateway.refunds)
+
+
 class WebhookSecurityTests(Base):
     def test_a_duplicate_event_changes_nothing(self):
         order = self.order()
@@ -335,6 +419,20 @@ class WebhookRaceTests(unittest.TestCase):
             saved = session.get(WebhookEvent, "evt_cap_race")
             self.assertIsNotNone(saved)
             self.assertEqual(saved.outcome, "held")
+
+    def test_concurrent_late_deliveries_issue_one_refund(self):
+        engine = self._file_engine()
+        gateway = FakeGateway()
+        rail = RazorpayRail(gateway, SECRET)
+        with Session(engine) as session:
+            order = rail.create_order(session, org_id=ORG, quote_id="q-race", quote=quote())
+            pid = gateway.pay(order.gateway_order_id)
+            gateway.payments[pid]["captured_at"] = int(datetime.fromisoformat(order.quote["expires_at"]).timestamp()) + 601
+            order_id = order.id
+        self._run_concurrent_webhooks(engine, rail, event("payment.captured", gateway.payments[pid]), "evt_late")
+        self.assertEqual(gateway.calls.count("refund_payment"), 1)
+        with Session(engine) as session:
+            self.assertEqual(session.get(PaymentOrder, order_id).status, REFUNDED)
 
     def test_two_concurrent_deliveries_of_the_same_failure_increment_once(self):
         engine = self._file_engine()

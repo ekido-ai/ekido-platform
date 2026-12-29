@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import unittest
+from datetime import datetime
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -62,11 +63,13 @@ class Flow(unittest.TestCase):
         body = {"recipe_id": "ticket-sorter-hinglish", "train": rows(40) if train is None else train, "test": rows(20, 1000) if test is None else test, **extra}
         return self.post(f"/v1/orgs/{org or self.org}/datasets", body)
 
-    def paid_quote(self):
+    def paid_quote(self, *, late=False):
         dataset = self.dataset(redactions={"phone": 3}).json()
         quote = self.post(f"/v1/orgs/{self.org}/quotes", {"dataset_id": dataset["dataset_id"]}).json()
         order = self.post(f"/v1/quotes/{quote['quote_id']}/orders").json()
         pid = self.gateway.pay(order["gateway_order_id"])
+        if late:
+            self.gateway.payments[pid]["captured_at"] = int(datetime.fromisoformat(quote["expires_at"]).timestamp()) + 601
         raw = event("payment.captured", self.gateway.payments[pid])
         with Session(self.app.state.engine) as session:
             self.app.state.payment_rail.handle_webhook(session, raw, sign(raw), f"evt_{pid}")
@@ -126,6 +129,17 @@ class Flow(unittest.TestCase):
         quote = self.post(f"/v1/orgs/{self.org}/quotes", {"dataset_id": dataset["dataset_id"]}).json()
         response = self.post(f"/v1/orgs/{self.org}/jobs", {"quote_id": quote["quote_id"]})
         self.assertEqual(response.status_code, 402)
+        self.assertEqual(self.calls, [])
+
+    def test_expired_capture_explains_refund_and_cannot_start_by_quote_or_order(self):
+        _, quote, order = self.paid_quote(late=True)
+        status = self.client.get(f"/v1/orders/{order['order_id']}").json()
+        self.assertEqual((status["status"], status["job_id"]), ("REFUNDED", None))
+        self.assertEqual(status["error"], "QUOTE_EXPIRED")
+        self.assertIn("refunded", status["detail"])
+        for body in ({"quote_id": quote["quote_id"]}, {"order_id": order["order_id"]}):
+            response = self.post(f"/v1/orgs/{self.org}/jobs", body)
+            self.assertEqual(response.json()["error"], "QUOTE_EXPIRED")
         self.assertEqual(self.calls, [])
 
     def test_a_paid_quote_starts_exactly_the_job_that_was_priced(self):

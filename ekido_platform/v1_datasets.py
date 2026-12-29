@@ -355,12 +355,14 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
     @router.get("/orders/{order_id}", tags=["billing"])
     def order_status(order_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         """Polled by the browser after Checkout until Razorpay's webhook marks the order paid (HELD)."""
-        from .payments import PaymentOrder
+        from .payments import EXPIRED_QUOTE, PaymentOrder, expired_capture, expiry_detail
 
         order = session.get(PaymentOrder, order_id)
         if order is None:
             raise AccountError("NOT_FOUND", "No such order.", 404)
         accounts.require_role(session, who, order.org_id, "owner", "admin", "member")
+        if expired_capture(session, order):
+            return {"order_id": order.id, "status": order.status, "job_id": None, "error": EXPIRED_QUOTE, "detail": expiry_detail(order)}
         return {"order_id": order.id, "status": order.status, "job_id": order.job_id if order.job_id and not order.job_id.startswith("claim-") else None}
 
     return router

@@ -9,7 +9,7 @@ The flow for one job's quote, in whole paise:
    The webhook body alone is never trusted.
 4. When the quality check is done: `settle` (it passed) records the split in the ledger, or `refund` (it failed)
    returns the full amount to the customer through Razorpay.
-5. `reconcile` compares Razorpay's list of payments with our orders and ledger and reports every difference.
+5. `reconcile` finishes missed expiry refunds and reports differences between Razorpay, our orders and the ledger.
 
 Provider earnings are recorded in the ledger and paid out later, when Razorpay Route and the company are ready, so no
 transfer is made here. The escrow contract and the coordinator's settlement code are not touched; the crypto rail
@@ -29,7 +29,7 @@ import logging
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, select, update
@@ -44,6 +44,8 @@ from .models import Base, Timestamped, new_id, utcnow
 log = logging.getLogger(__name__)
 
 CREATED, HELD, SETTLED, REFUNDED, NEEDS_REVIEW = "CREATED", "HELD", "SETTLED", "REFUNDED", "NEEDS_REVIEW"
+CAPTURE_GRACE = timedelta(minutes=10)
+EXPIRED_QUOTE = "QUOTE_EXPIRED"
 
 
 class PaymentError(ValueError):
@@ -92,8 +94,28 @@ class LedgerEntry(Timestamped, Base):
     __table_args__ = (UniqueConstraint("order_id", "kind", "account"),)
     order_id: Mapped[str] = mapped_column(ForeignKey("payment_orders.id"), index=True)
     kind: Mapped[str] = mapped_column(String(24))
-    account: Mapped[str] = mapped_column(String(80), default="")  # the payee for PROVIDER_EARNING, else ""
+    account: Mapped[str] = mapped_column(String(80), default="")  # provider payee, or QUOTE_EXPIRED for captures reserved for refund
     amount_paise: Mapped[int] = mapped_column(BigInteger)
+
+
+def expired_capture(session: Session, order: PaymentOrder) -> bool:
+    """Only this capture account is automatically refundable while under review. Never edit the signed quote."""
+    return order.status in (NEEDS_REVIEW, REFUNDED) and session.scalar(select(LedgerEntry.id).where(
+        LedgerEntry.order_id == order.id, LedgerEntry.kind == "CAPTURE", LedgerEntry.account == EXPIRED_QUOTE)) is not None
+
+
+def expiry_detail(order: PaymentOrder) -> str:
+    return ("The quote expired before payment. Your payment was refunded." if order.status == REFUNDED
+            else "The quote expired before payment. Your refund is pending.")
+
+
+def captured_late(order: PaymentOrder, payment: dict) -> bool:
+    """Did the customer pay after the price expired? Razorpay's own times decide, never the time its webhook reached us:
+    a delayed webhook must not refund someone who paid on time."""
+    paid_at = payment.get("captured_at") or payment.get("created_at")
+    if type(paid_at) not in (int, float):
+        return False  # no time to judge by: keep the order, as before
+    return datetime.fromtimestamp(paid_at, timezone.utc) > datetime.fromisoformat(order.quote["expires_at"]) + CAPTURE_GRACE
 
 
 # ---------------------------------------------------------------------------------------------------- gateway
@@ -257,7 +279,8 @@ class RazorpayRail:
         key = (event_id or "").strip() or "sha256:" + hashlib.sha256(raw_body).hexdigest()
         if self.cache is not None and self.cache.webhook_seen(key):  # only after the signature check above
             return "duplicate"
-        if session.get(WebhookEvent, key) is not None:
+        previous = session.get(WebhookEvent, key)
+        if previous is not None and not (event == previous.event == "payment.captured" and previous.outcome == "processing"):
             return "duplicate"
         # Claim the event row before running any handler (on_subscription_event commits inside).
         # ON CONFLICT DO NOTHING serializes concurrent deliveries on the PK without catching
@@ -266,6 +289,11 @@ class RazorpayRail:
         claim = insert_fn(WebhookEvent).values(event_id=key, received_at=utcnow(), event=event[:60], outcome="processing").on_conflict_do_nothing(index_elements=["event_id"])
         with session.no_autoflush:
             claimed = session.execute(claim).rowcount == 1
+            if not claimed and event == "payment.captured":
+                # A late capture commits before calling Razorpay. Reclaim only an unfinished delivery.
+                claimed = session.execute(update(WebhookEvent).where(
+                    WebhookEvent.event_id == key, WebhookEvent.event == event, WebhookEvent.outcome == "processing"
+                ).values(received_at=utcnow())).rowcount == 1
         if not claimed:
             return "duplicate"
         try:
@@ -301,22 +329,40 @@ class RazorpayRail:
             order.failed_attempts += 1  # the customer can try again on the same order
         return "failed_recorded"
 
-    def _on_captured(self, session: Session, entity: dict) -> str:
-        order = self._order_for(session, entity.get("order_id"))
+    def _on_captured(self, session: Session, entity: dict, *, refund_only: bool = False) -> str:
+        order = session.scalar(select(PaymentOrder).where(PaymentOrder.gateway_order_id == entity.get("order_id"))
+                               .with_for_update().execution_options(populate_existing=True))
         payment_id = entity.get("id")
         if order is None or not payment_id:
             return "unknown_order"
-        if order.gateway_payment_id == payment_id and order.status in (HELD, SETTLED, REFUNDED):
-            return "already_held"
+        if order.gateway_payment_id == payment_id:
+            if order.status == REFUNDED:
+                return "already_refunded"
+            if expired_capture(session, order):
+                self.refund(session, order.id, EXPIRED_QUOTE)
+                return "refunded"
+            return "needs_review" if order.status == NEEDS_REVIEW else "already_held"
+        if refund_only and order.status != CREATED:
+            return "ignored"
         remote = self.gateway.fetch_payment(payment_id)  # never trust the webhook's own numbers
         if not (remote.get("id") == payment_id and remote.get("order_id") == order.gateway_order_id
                 and remote.get("amount") == order.amount_paise and remote.get("currency") == order.currency and remote.get("status") == "captured"):
-            order.status = NEEDS_REVIEW
+            if not refund_only:
+                order.status = NEEDS_REVIEW
             log.warning("payment %s did not match order %s; flagged for review", payment_id, order.id)
             return "needs_review"
         if order.gateway_payment_id not in (None, payment_id):
             order.status = NEEDS_REVIEW  # a second, different payment for one order
             return "needs_review"
+        if captured_late(order, remote):
+            # Never expose HELD, even briefly. Persist the decision before the external side effect.
+            order.gateway_payment_id, order.status = payment_id, NEEDS_REVIEW
+            self._add(session, order, "CAPTURE", EXPIRED_QUOTE, order.amount_paise)
+            session.commit()
+            self.refund(session, order.id, EXPIRED_QUOTE)
+            return "refunded"
+        if refund_only:
+            return "ignored"  # ordinary missed payments still go in the reconciliation report
         order.gateway_payment_id, order.status = payment_id, HELD
         self._add(session, order, "CAPTURE", "", order.amount_paise)
         return "held"
@@ -345,25 +391,28 @@ class RazorpayRail:
         return order
 
     def refund(self, session: Session, order_id: str, reason: str = "quality check failed") -> PaymentOrder:
-        """The job failed (or was cancelled): the full amount goes back to the customer. Safe to call again."""
-        order = self._get(session, order_id)
+        """Return the full amount for a late payment or a failed or cancelled job. Safe to call again."""
+        # SQLite ignores FOR UPDATE. Take its write lock before checking an interrupted refund.
+        if reason == EXPIRED_QUOTE and session.get_bind().dialect.name == "sqlite":
+            session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id, PaymentOrder.status == NEEDS_REVIEW)
+                            .values(status=NEEDS_REVIEW))
+        order = self._get(session, order_id, lock=True)
         if order.status == REFUNDED:
             return order
-        if order.status != HELD or not order.gateway_payment_id:
+        if not order.gateway_payment_id or (order.status != HELD and not expired_capture(session, order)):
             raise PaymentError("NOT_HELD", f"only a paid order can be refunded; this one is {order.status}", 409)
-        # Ask Razorpay first. A crash between "Razorpay refunded" and "we recorded it" would otherwise leave the order HELD with the money
-        # already returned, and every retry would fail at Razorpay. If the payment is already refunded in full, just record that.
-        payment = self.gateway.fetch_payment(order.gateway_payment_id)  # raises: stays HELD, retry later
+        # A crash can leave the money returned but not recorded here. Check before asking again.
+        payment = self.gateway.fetch_payment(order.gateway_payment_id)
         if not (payment.get("id") == order.gateway_payment_id and payment.get("order_id") == order.gateway_order_id
                 and payment.get("amount") == order.amount_paise and payment.get("currency") == order.currency):
             raise PaymentError("GATEWAY_MISMATCH", "the payment at Razorpay does not match this order", 502)
         already = payment.get("amount_refunded") or 0
-        if already == order.amount_paise:
+        if already == order.amount_paise or (not already and payment.get("status") == "refunded"):
             log.warning("order %s was already refunded at Razorpay; recording it without asking again", order.id)
         elif already:
             raise PaymentError("PARTIAL_REFUND", f"Razorpay has already refunded {already} of {order.amount_paise} paise; a person must settle this order", 409)
         else:
-            remote = self.gateway.refund_payment(order.gateway_payment_id, order.amount_paise, receipt=f"refund-{order.id}")  # raises: stays HELD, retry later
+            remote = self.gateway.refund_payment(order.gateway_payment_id, order.amount_paise, receipt=f"refund-{order.id}")
             if remote.get("amount") != order.amount_paise:
                 raise PaymentError("GATEWAY_MISMATCH", "Razorpay refunded a different amount than was asked", 502)
         self._add(session, order, "REFUND", "", -order.amount_paise)
@@ -385,6 +434,11 @@ class RazorpayRail:
                 report.unknown_payments.append(payment.get("id", "?"))
                 continue
             seen_orders.add(order.id)
+            missed = order.status == CREATED and payment.get("status") == "captured"
+            pending = order.status == NEEDS_REVIEW and order.gateway_payment_id == payment.get("id")
+            if missed or pending:
+                if self._on_captured(session, payment, refund_only=True) == "refunded":
+                    continue  # the list predates the confirmed refund
             if payment.get("amount") != order.amount_paise:
                 report.amount_mismatch.append(order.id)
             if order.status in (CREATED, NEEDS_REVIEW):
@@ -402,8 +456,8 @@ class RazorpayRail:
         return report
 
     # -- helpers
-    def _get(self, session: Session, order_id: str) -> PaymentOrder:
-        order = session.get(PaymentOrder, order_id)
+    def _get(self, session: Session, order_id: str, *, lock: bool = False) -> PaymentOrder:
+        order = session.get(PaymentOrder, order_id, with_for_update=lock, populate_existing=lock)
         if order is None:
             raise PaymentError("NOT_FOUND", "no such order", 404)
         return order
