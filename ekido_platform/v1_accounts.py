@@ -14,7 +14,7 @@ from typing import Any, Callable, Protocol
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -28,8 +28,8 @@ log = logging.getLogger(__name__)
 
 
 class EmailSender(Protocol):
-    def send_login_link(self, email: str, link: str) -> None:
-        """Delivers a one-time sign-in link to the address."""
+    def send_login_link(self, email: str, link: str, code: str) -> None:
+        """Delivers a one-time sign-in link to the address, and the code that does the same in the app."""
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         """Delivers a team invite: the same kind of one-time sign-in link, in an email that names the team and inviter."""
@@ -38,7 +38,7 @@ class EmailSender(Protocol):
 class NoEmail:
     """No sender configured: sign-in links can't be delivered, so starting one fails clearly."""
 
-    def send_login_link(self, email: str, link: str) -> None:
+    def send_login_link(self, email: str, link: str, code: str) -> None:
         raise AccountError("EMAIL_UNAVAILABLE", "Email sign-in isn't set up on this server yet.", 503)
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
@@ -48,8 +48,8 @@ class NoEmail:
 class LogEmail:
     """Development only: writes the link to the server log instead of sending it."""
 
-    def send_login_link(self, email: str, link: str) -> None:
-        log.warning("sign-in link for %s (EMAIL_SENDER=log, not for production): %s", email, link)
+    def send_login_link(self, email: str, link: str, code: str) -> None:
+        log.warning("sign-in link for %s (EMAIL_SENDER=log, not for production): %s code=%s", email, link, code)
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         log.warning("invite to %s for %s (EMAIL_SENDER=log, not for production): %s", emails.one_line(invite.team, 80), email, link)
@@ -65,8 +65,8 @@ class SesEmail:
             client = boto3.client("ses", region_name=region)
         self.client, self.sender = client, sender
 
-    def send_login_link(self, email: str, link: str) -> None:
-        self._send(email, SUBJECT, {"Text": {"Data": login_text(link)}})
+    def send_login_link(self, email: str, link: str, code: str) -> None:
+        self._send(email, SUBJECT, {"Text": {"Data": login_text(link, code)}})
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         body = {"Text": {"Data": emails.invite_text(invite, link)}, "Html": {"Data": emails.invite_html(invite, link)}}
@@ -88,8 +88,8 @@ class SmtpEmail:
         self.smtp_class = smtp_class or smtplib.SMTP
         self.host, self.port, self.user, self.password, self.sender, self.timeout = host, port, user, password, sender, timeout
 
-    def send_login_link(self, email: str, link: str) -> None:
-        self._send(email, SUBJECT, login_text(link))
+    def send_login_link(self, email: str, link: str, code: str) -> None:
+        self._send(email, SUBJECT, login_text(link, code))
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         self._send(email, emails.invite_subject(invite), emails.invite_text(invite, link), emails.invite_html(invite, link))
@@ -114,8 +114,10 @@ class SmtpEmail:
 SUBJECT = "Your Ekido sign-in link"
 
 
-def login_text(link: str) -> str:
-    return f"Sign in to Ekido:\n\n{link}\n\nThe link works once, for 15 minutes. If you didn't ask for it, ignore this email."
+def login_text(link: str, code: str) -> str:
+    return (f"Sign in to Ekido:\n\n{link}\n\nIn the Ekido app, type this code instead: {code}\n\n"
+            "Either one works once, for 15 minutes. Never give the code to anyone: Ekido doesn't ask for it by phone or message. "
+            "If you didn't ask for this, ignore this email.")
 
 
 def not_sent(error: Exception) -> AccountError:
@@ -133,7 +135,17 @@ class EmailStart(Strict):
 
 
 class EmailVerify(Strict):
-    token: str = Field(max_length=200)
+    """The link's token, or the address with the code from the email."""
+
+    token: str | None = Field(default=None, max_length=200)
+    email: str | None = Field(default=None, max_length=320)
+    code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+
+    @model_validator(mode="after")
+    def one_way(self):
+        if (self.token is None) == (self.code is None) or (self.code is None) != (self.email is None):
+            raise ValueError("send the token, or the email with its code")
+        return self
 
 
 class NewOrg(Strict):
@@ -216,13 +228,18 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
     @router.post("/auth/email/start", status_code=202)
     def email_start(body: EmailStart, session: Session = Depends(db)) -> dict[str, Any]:
         token = accounts.start_login(session, body.email)
-        sender.send_login_link(accounts.normalise_email(body.email), f"{site_url.rstrip('/')}/login/verify?token={token}")
+        code = accounts.add_code(session, token)
+        session.close()
+        sender.send_login_link(accounts.normalise_email(body.email), f"{site_url.rstrip('/')}/login/verify?token={token}", code)
         # Same answer whether or not an account exists, so the endpoint can't be used to probe for users.
         return {"sent": True}
 
     @router.post("/auth/email/verify")
     def email_verify(body: EmailVerify, response: Response, session: Session = Depends(db)) -> dict[str, Any]:
-        user, token = accounts.finish_login(session, body.token)
+        if body.token is not None:
+            user, token = accounts.finish_login(session, body.token)
+        else:
+            user, token = accounts.finish_login_with_code(session, body.email, body.code)
         response.set_cookie(COOKIE, token, max_age=int(accounts.SESSION_TTL.total_seconds()), httponly=True, secure=cookie_secure, samesite="lax", path="/")
         return accounts.me(session, user.id)
 

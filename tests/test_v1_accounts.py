@@ -39,6 +39,58 @@ class V1Accounts(unittest.TestCase):
         me = self.client.get("/v1/me").json()
         self.assertEqual((me["email"], me["orgs"]), ("asha@example.com", []))
 
+    def code(self, email="asha@example.com"):
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING") as logs:
+            self.assertEqual(self.client.post("/v1/auth/email/start", json={"email": email}).status_code, 202)
+        return re.search(r"code=(\d{6})$", logs.output[-1]).group(1)
+
+    def try_code(self, code, email="asha@example.com"):
+        return self.client.post("/v1/auth/email/verify", json={"email": email, "code": code})
+
+    @staticmethod
+    def other(code):
+        return f"{(int(code) + 1) % 1_000_000:06d}"
+
+    def test_the_code_signs_in_once(self):
+        code = self.code()
+        self.assertEqual(self.try_code(code, "Asha@Example.com").json()["email"], "asha@example.com")
+        self.assertEqual(self.client.get("/v1/me").status_code, 200)
+        again = self.try_code(code)
+        self.assertEqual((again.status_code, again.json()["error"]), (401, "CODE_INVALID"))
+
+    def test_the_code_belongs_to_one_address(self):
+        code = self.code()
+        self.assertEqual(self.try_code(code, "ravi@example.com").json()["error"], "CODE_INVALID")
+        self.assertEqual(self.try_code(code).status_code, 200)
+
+    def test_guessing_stops_after_five_wrong_codes_and_the_link_still_works(self):
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING") as logs:
+            self.client.post("/v1/auth/email/start", json={"email": "asha@example.com"})
+        token, code = re.search(r"token=([\w-]+) code=(\d{6})", logs.output[-1]).groups()
+        for _ in range(5):
+            self.assertEqual(self.try_code(self.other(code)).json()["error"], "CODE_INVALID")
+        locked = self.try_code(code)
+        self.assertEqual((locked.status_code, locked.json()["error"]), (429, "CODE_LOCKED"))
+        self.assertEqual(self.client.post("/v1/auth/email/verify", json={"token": token}).status_code, 200)
+
+    def test_only_the_newest_code_works(self):
+        old, new = self.code(), self.code()
+        if old != new:
+            self.assertEqual(self.try_code(old).status_code, 401)
+        self.assertEqual(self.try_code(new).status_code, 200)
+
+    def test_a_used_link_ends_its_code(self):
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING") as logs:
+            self.client.post("/v1/auth/email/start", json={"email": "asha@example.com"})
+        token, code = re.search(r"token=([\w-]+) code=(\d{6})", logs.output[-1]).groups()
+        self.assertEqual(self.client.post("/v1/auth/email/verify", json={"token": token}).status_code, 200)
+        self.assertEqual(self.try_code(code).status_code, 401)
+
+    def test_verify_takes_the_link_or_the_code_and_nothing_between(self):
+        for body in ({}, {"code": "123456"}, {"email": "asha@example.com"}, {"token": "x", "code": "123456", "email": "asha@example.com"},
+                     {"email": "asha@example.com", "code": "12345"}, {"email": "asha@example.com", "code": "\u0967\u0968\u0969\u096a\u096b\u096c"}):
+            self.assertEqual(self.client.post("/v1/auth/email/verify", json=body).status_code, 422, body)
+
     def test_errors_have_one_shape(self):
         response = self.client.get("/v1/me")
         self.assertEqual(response.status_code, 401)

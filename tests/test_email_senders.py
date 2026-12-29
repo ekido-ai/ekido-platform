@@ -69,11 +69,12 @@ class Senders(unittest.TestCase):
         return SmtpEmail("smtp.example", 587, "team@example.com", "app-password", "Ekido <team@example.com>", smtp_class=FakeSmtp)
 
     def test_smtp_sends_over_starttls_after_login(self):
-        self.smtp().send_login_link("asha@example.com", f"{SITE}/login/verify?token=abc")
+        self.smtp().send_login_link("asha@example.com", f"{SITE}/login/verify?token=abc", "012345")
         self.assertEqual(FakeSmtp.steps, [("connect", "smtp.example", 587), ("starttls",), ("login", "team@example.com"), ("quit",)])
         message = FakeSmtp.sent[0]
         self.assertEqual((message["To"], message["From"], message["Subject"]), ("asha@example.com", "Ekido <team@example.com>", "Your Ekido sign-in link"))
         self.assertIn(f"{SITE}/login/verify?token=abc", message.get_content())
+        self.assertIn("012345", message.get_content())
 
     def test_a_refused_smtp_send_is_a_clear_503_and_logs_no_secrets(self):
         FakeSmtp.refuse = True
@@ -85,6 +86,7 @@ class Senders(unittest.TestCase):
         joined = " ".join(logs.output)
         self.assertIn("SMTPAuthenticationError", joined)
         self.assertNotIn("token=", joined)
+        self.assertNotIn("code=", joined)
         self.assertNotIn("app-password", joined)
 
     def test_an_ses_rejection_is_a_clear_503(self):
