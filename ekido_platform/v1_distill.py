@@ -50,7 +50,7 @@ from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
 from .models import Base, Timestamped, utcnow
 from .payments import HELD, PaymentError, PaymentOrder
-from .v1_datasets import Dataset, Quote, dataset_bytes, recipe_job, split_rows
+from .v1_datasets import Dataset, Quote, dataset_bytes, json_line, recipe_job, split_rows
 from .v1_jobs import activate_linked_job, activate_new_job, cancel_quietly, claim_marker, create_paid_job, is_stale_claim, job_state, release_claim, uncertain_error
 
 GENERATING, REVIEW, APPROVED, TRAINING, REJECTED, FAILED = "GENERATING", "REVIEW", "APPROVED", "TRAINING", "REJECTED", "FAILED"
@@ -154,7 +154,7 @@ def own(session: Session, org_id: str, distillation_id: str, *, for_update: bool
 
 
 def generated_rows(row: Distillation, wrapper: data_lock.IdentityWrapper | None) -> list[dict]:
-    return [json.loads(line) for line in data_lock.read_generated(row, wrapper).decode("utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in data_lock.read_generated(row, wrapper).decode("utf-8").split("\n") if line.strip()]
 
 
 def view(row: Distillation, *, with_sample: bool = False, wrapper: data_lock.IdentityWrapper | None = None) -> dict[str, Any]:
@@ -249,7 +249,7 @@ def accept_rows(session: Session, distillation_id: str, body: Generated, rail, w
     rows: list[dict] = []
     if problem is None:
         try:
-            rows = [json.loads(line) for line in body.rows_jsonl.splitlines() if line.strip()]
+            rows = [json.loads(line) for line in body.rows_jsonl.split("\n") if line.strip()]
         except ValueError:
             problem = "the generated file is not JSON lines"
     if problem is None:
@@ -268,7 +268,7 @@ def accept_rows(session: Session, distillation_id: str, body: Generated, rail, w
         session.commit()
         _refund(rail, session, row.order_id, "example generation failed")
         return row
-    content = ("\n".join(json.dumps(x, ensure_ascii=False, sort_keys=True) for x in rows) + "\n").encode("utf-8")
+    content = ("\n".join(json_line(x) for x in rows) + "\n").encode("utf-8")
     row.generated_rows = len(rows)
     data_lock.store_generated(row, content, wrapper)
     row.sample = sorted(secrets.SystemRandom().sample(range(len(rows)), min(SAMPLE_SIZE, len(rows))))
