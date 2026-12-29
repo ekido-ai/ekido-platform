@@ -29,7 +29,7 @@ from ekido_core.job_states import JobState
 
 from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
-from .payments import HELD, PaymentOrder
+from .payments import EXPIRED_QUOTE, HELD, PaymentOrder, expired_capture, expiry_detail
 from .request_id import forward_request_id
 
 # (method, path, JSON body) -> (status, parsed JSON); raises OSError when the Coordinator cannot be reached.
@@ -219,6 +219,8 @@ def build_jobs_router(engine: Engine, principal: Callable, coordinator: Coordina
         if order is None or order.org_id != org_id:
             raise AccountError("NOT_FOUND", "No such order.", 404)
         if order.status != HELD:
+            if expired_capture(session, order):
+                raise AccountError(EXPIRED_QUOTE, expiry_detail(order), 410)
             raise AccountError("NOT_PAID", f"This order is {order.status}, so no job can start from it.", 402 if body.quote_id else 409)
         if order.job_id and not order.job_id.startswith("claim-"):
             order_id, job_id = order.id, order.job_id
