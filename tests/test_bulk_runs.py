@@ -18,7 +18,7 @@ from ekido_platform.v1_bulk_runs import BulkRun, erase_bulk_runs, results_csv, s
 SITE = "https://ekido.example"
 MODEL = "sample-product-descriptions"
 # The same receipt and hashes are in ekido-devices, core/src/proof.rs: both sides must agree on every byte.
-RECEIPT = {"device_id": "d1", "public_key": "KEY", "piece_id": "p1", "time": 1798560000, "nonce": "0123456789abcdef0123456789abcdef", "signature": "SIG",
+RECEIPT = {"device_id": "phone-one", "public_key": "KEY", "piece_id": "p1", "time": 1798560000, "nonce": "0123456789abcdef0123456789abcdef", "signature": "SIG",
            "body_sha256": "b" * 64, "accepted": True, "milli_paise": 1250}
 
 
@@ -45,7 +45,7 @@ class FakeDevices:
             prompts = run["body"]["prompts"]
             answers = [f"about {p[-20:]}" for p in prompts]
             return 200, {"run_id": run_id, "terms_hash": terms_hash(run_id, run["body"]["model"]["sha256"], prompts), "verdict_hash": verdict_hash(run_id, [RECEIPT], answers),
-                         "milli_paise": {"d1": 1250}, "receipts": [RECEIPT], **self.lies}
+                         "milli_paise": {"phone-one": 1250}, "receipts": [RECEIPT], **self.lies}
         if rest.startswith("answers"):
             limit = int(rest.partition("=")[2] or 5000)
             return 200, {"answers": [{"index": i, "answer": f"about {p[-20:]}"} for i, p in enumerate(run["body"]["prompts"][:min(limit, run["done"])])]}
@@ -163,7 +163,7 @@ class BulkRuns(unittest.TestCase):
         self.coordinator.anchored = True
         answer = self.client.get(f"{self.base}/{run}/proof")
         self.assertEqual((answer.json()["status"], answer.json()["batch"]["tx_hash"]), ("anchored", "0x2"))
-        self.assertNotIn("d1", answer.text)  # never which phone
+        self.assertNotIn("phone-one", answer.text)  # never which phone (a name no hash can hold by chance)
 
     def test_a_proof_that_does_not_match_the_results_is_not_sent(self):
         run = self.started(10)
