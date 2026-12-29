@@ -43,6 +43,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, Session, defer, mapped_column
 
 from ekido_core import distill_contract
+from ekido_core.job_states import JobState
 from ekido_core.recipes import recipe
 
 from . import accounts, data_lock
@@ -50,7 +51,7 @@ from .accounts import AccountError, JobOwner, Principal
 from .models import Base, Timestamped, utcnow
 from .payments import HELD, PaymentError, PaymentOrder
 from .v1_datasets import Dataset, Quote, dataset_bytes, recipe_job, split_rows
-from .v1_jobs import activate_linked_job, activate_new_job, cancel_quietly, claim_marker, create_paid_job, is_stale_claim, release_claim, uncertain_error
+from .v1_jobs import activate_linked_job, activate_new_job, cancel_quietly, claim_marker, create_paid_job, is_stale_claim, job_state, release_claim, uncertain_error
 
 GENERATING, REVIEW, APPROVED, TRAINING, REJECTED, FAILED = "GENERATING", "REVIEW", "APPROVED", "TRAINING", "REJECTED", "FAILED"
 SAMPLE_SIZE = 20
@@ -426,7 +427,9 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
                 raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
             job_id = order.job_id
             session.rollback()
-            activate_linked_job(post, job_id)
+            # An earlier request may have started it without hearing back. Then only our own state is behind.
+            if job_state(post, job_id)[1] in (None, JobState.OPEN, JobState.CANCELLED):
+                activate_linked_job(post, job_id)
             row.state = TRAINING
             session.commit()
             return job_id

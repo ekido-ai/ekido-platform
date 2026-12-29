@@ -520,6 +520,18 @@ class Approving(Base):
         self.assertEqual((retry.status_code, retry.json()["state"], retry.json()["job_id"]), (201, "TRAINING", row.training_job_id))
         self.assertEqual(len(self.coordinator.posted("/jobs")), before)
 
+    def test_a_retry_notices_that_the_first_request_did_start_the_job(self):
+        _, did, _ = self.in_review()
+        c = self.client("asha@example.com")
+        self.coordinator.slow_start, self.coordinator.cancel_status, self.coordinator.state = True, None, None
+        self.assertEqual(c.post(self.url(did, "/approve")).status_code, 503)
+        job_id, jobs = self.row(did).training_job_id, len(self.coordinator.posted("/jobs"))
+        for state, answer in ((None, (503, "APPROVED")), ("CANCELLED", (409, "APPROVED")), ("RUNNING", (201, "TRAINING"))):
+            with self.subTest(state=state):
+                self.coordinator.state = state
+                self.assertEqual((c.post(self.url(did, "/approve")).status_code, self.row(did).state), answer)
+        self.assertEqual((self.row(did).training_job_id, len(self.coordinator.posted("/jobs"))), (job_id, jobs))
+
     def test_approving_reclaims_a_stale_claim_and_uses_a_timestamped_marker(self):
         import time
         from ekido_platform import v1_jobs
