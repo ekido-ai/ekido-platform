@@ -224,16 +224,18 @@ class Reconciliation:
     amount_mismatch: list[str] = field(default_factory=list)
     refund_mismatch: list[str] = field(default_factory=list)  # we say REFUNDED, Razorpay doesn't show a refund (or the reverse)
     missing_at_gateway: list[str] = field(default_factory=list)  # we hold it, Razorpay's list doesn't have it
+    refund_failed: list[str] = field(default_factory=list)  # a late payment we tried to refund here and could not
     ledger_unbalanced: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return not any((self.unknown_payments, self.not_held, self.amount_mismatch, self.refund_mismatch, self.missing_at_gateway, self.ledger_unbalanced))
+        return not any((self.unknown_payments, self.not_held, self.amount_mismatch, self.refund_mismatch, self.missing_at_gateway,
+                        self.refund_failed, self.ledger_unbalanced))
 
     def as_dict(self) -> dict:
         return {"ok": self.ok, "checked": self.checked, "unknown_payments": self.unknown_payments, "not_held": self.not_held,
                 "amount_mismatch": self.amount_mismatch, "refund_mismatch": self.refund_mismatch,
-                "missing_at_gateway": self.missing_at_gateway, "ledger_unbalanced": self.ledger_unbalanced}
+                "missing_at_gateway": self.missing_at_gateway, "refund_failed": self.refund_failed, "ledger_unbalanced": self.ledger_unbalanced}
 
 
 class RazorpayRail:
@@ -437,8 +439,16 @@ class RazorpayRail:
             missed = order.status == CREATED and payment.get("status") == "captured"
             pending = order.status == NEEDS_REVIEW and order.gateway_payment_id == payment.get("id")
             if missed or pending:
-                if self._on_captured(session, payment, refund_only=True) == "refunded":
-                    continue  # the list predates the confirmed refund
+                order_id = order.id
+                try:
+                    if self._on_captured(session, payment, refund_only=True) == "refunded":
+                        continue  # the list predates the confirmed refund
+                except PaymentError as exc:
+                    # One refund that can't be finished must not stop the payments after it from being checked.
+                    session.rollback()
+                    log.error("order %s: its late payment could not be refunded: %s", order_id, exc.code)
+                    report.refund_failed.append(order_id)
+                    continue
             if payment.get("amount") != order.amount_paise:
                 report.amount_mismatch.append(order.id)
             if order.status in (CREATED, NEEDS_REVIEW):
