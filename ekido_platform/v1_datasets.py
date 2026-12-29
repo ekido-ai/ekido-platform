@@ -192,6 +192,15 @@ def row_problems(recipe_id: str, train: list[dict], test: list[dict]) -> list[st
     return problems
 
 
+def json_line(row: dict) -> str:
+    """One row on one line. JSON may hold U+0085, U+2028 and U+2029 as they are, but `str.splitlines` breaks a line at them, and devices and
+    checkers read these files with it. So they are written as escapes: the same text, and one line for every reader."""
+    line = json.dumps(row, ensure_ascii=False, sort_keys=True)
+    for character in "\x85\u2028\u2029":
+        line = line.replace(character, f"\\u{ord(character):04x}")
+    return line
+
+
 def dataset_bytes(recipe_id: str, train: list[dict], test: list[dict]) -> bytes:
     """One JSONL line per row with its split, keys sorted and values trimmed: the same rows always give the same bytes."""
     r = recipe(recipe_id)
@@ -199,13 +208,13 @@ def dataset_bytes(recipe_id: str, train: list[dict], test: list[dict]) -> bytes:
     data = io.BytesIO()
     for split, rows in (("train", train), ("test", test)):
         for row in rows:
-            data.write(json.dumps({"split": split, **clean(row)}, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+            data.write(json_line({"split": split, **clean(row)}).encode("utf-8"))
             data.write(b"\n")
     return data.getvalue() or b"\n"
 
 
 def split_rows(content: bytes, split: str) -> list[dict]:
-    rows = [json.loads(line) for line in content.decode("utf-8").splitlines() if line.strip()]
+    rows = [json.loads(line) for line in content.decode("utf-8").split("\n") if line.strip()]
     return [row for row in rows if row.get("split") == split]
 
 

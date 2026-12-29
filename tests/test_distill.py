@@ -262,6 +262,16 @@ class WhenGenerationEnds(Base):
         self.assertFalse(any("held back test ticket" in x["text"] for x in shown["sample"]))
         self.assertEqual(self.order_status(order_id), "HELD")  # nothing refunded
 
+    def test_a_row_with_a_rare_line_break_inside_its_text_is_one_row(self):
+        """Text copied from web pages can hold U+2028. `str.splitlines` breaks a row there, and a good job would be refunded."""
+        order_id, _ = self.paid_order()
+        did = self.start(order_id).json()["distillation_id"]
+        rows = generated()
+        rows[0]["text"] = "generated ticket with\u2028a break\x85and\u2029more"
+        self.assertEqual(self.report(did, rows).status_code, 200)
+        self.assertEqual((self.row(did).state, self.row(did).generated_rows), ("REVIEW", len(rows)))
+        self.assertEqual(self.client("asha@example.com").get(self.url(did)).status_code, 200)
+
     def test_two_samples_differ(self):
         samples = set()
         for _ in range(4):
