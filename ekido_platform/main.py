@@ -122,7 +122,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     # SQLite (tests): create the tables. Postgres: the schema belongs to the migrations in apps/platform/alembic,
     # which the service unit runs before it starts.
     from . import admin_lock, switches  # noqa: F401  (tables, as below)
-    from . import payments, plans, privacy, v1_admin, v1_assistant, v1_bulk_runs, v1_datasets, v1_distill, v1_invoices  # noqa: F401  (register their tables before create_all)
+    from . import payments, plans, privacy, v1_admin, v1_assistant, v1_bulk_runs, v1_datasets, v1_distill, v1_invoices, v1_my_devices  # noqa: F401  (register their tables before create_all)
 
     if engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
@@ -227,6 +227,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         sha256=settings.bulk_model_sha256, bytes=settings.bulk_model_bytes, url=settings.bulk_model_url), lambda *a: app.state.coordinator_post(*a))
     app.state.stop_bulk_run = bulk_router.stop_run
     app.include_router(bulk_router)
+    app.include_router(v1_my_devices.build_my_devices_router(engine, principal, lambda *a: app.state.devices_call(*a), lambda *a: app.state.coordinator_get(*a)))
 
     app.include_router(build_invoices_router(engine, principal, seller=Party(settings.seller_name, (), settings.seller_gstin or None), test_mode=settings.invoice_test_mode))
 
@@ -261,7 +262,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         session.execute(delete(plans.PlanUsage).where(plans.PlanUsage.org_id == org_id))
         session.execute(delete(plans.TeamPlan).where(plans.TeamPlan.org_id == org_id))
 
-    app.include_router(build_privacy_router(engine, principal, on_erased=cache.forget_callers, exporters={"payments": export_payments, "plans": export_plans, "bulk_runs": export_bulk_runs}, org_erasers=[erase_plans, v1_distill.erase_distillations, v1_bulk_runs.erase_bulk_runs],
+    app.include_router(build_privacy_router(engine, principal, on_erased=cache.forget_callers, exporters={"payments": export_payments, "plans": export_plans, "bulk_runs": export_bulk_runs, "devices": v1_my_devices.export_devices}, org_erasers=[erase_plans, v1_distill.erase_distillations, v1_bulk_runs.erase_bulk_runs],
                                             job_checks=[privacy.refuse_while_jobs_run(lambda: app.state.coordinator_get)]))
     @app.exception_handler(AccountError)
     async def account_refused(_: Request, exc: AccountError):

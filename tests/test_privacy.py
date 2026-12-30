@@ -151,7 +151,7 @@ class ExportTests(Base):
             s.commit()
         files = self.export()
         self.assertEqual(set(files), {"README.txt", "profile.json", "emails.json", "teams.json", "api_keys.json", "sessions.json", "consents.json", "jobs.json",
-                                      "deletion_requests.json", "payments.json", "plans.json", "bulk_runs.json"})
+                                      "deletion_requests.json", "payments.json", "plans.json", "bulk_runs.json", "devices.json"})
         self.assertEqual(json.loads(files["emails.json"])[0]["email"], "asha@example.com")
         self.assertEqual(json.loads(files["teams.json"])[0]["name"], "Asha Traders")
         self.assertEqual(json.loads(files["teams.json"])[0]["your_role"], "owner")

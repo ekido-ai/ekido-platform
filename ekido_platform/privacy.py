@@ -33,6 +33,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .accounts import AccountError, ApiKey, Consent, InferenceUsage, JobOwner, LoginToken, Org, OrgMember, UserEmail, WebSession
 from .models import Base, Timestamped, User, new_id, utcnow
+from .v1_my_devices import UserDevice
 
 PURPOSES = ("account", "training-data-processing", "marketing-email")
 ERASURE_WINDOW = timedelta(days=30)
@@ -257,6 +258,7 @@ def request_deletion(session: Session, user_id: str, org_erasers: list[OrgEraser
         session.execute(delete(UserEmail).where(UserEmail.user_id == user_id))
         session.execute(delete(WebSession).where(WebSession.user_id == user_id))
         session.execute(delete(Consent).where(Consent.user_id == user_id))
+        session.execute(delete(UserDevice).where(UserDevice.user_id == user_id))  # the devices go on; only whose they are is forgotten
         user.display_name = None
         request.summary = {"teams_erased": len(erase_orgs), "teams_left": len(memberships) - len(erase_orgs), "erasure_tasks": tasks}
         if tasks == 0:
