@@ -98,6 +98,12 @@ class LedgerEntry(Timestamped, Base):
     amount_paise: Mapped[int] = mapped_column(BigInteger)
 
 
+def provider_earnings(session: Session, order_id: str) -> dict[str, int]:
+    """What each payee got from an order, in whole paise. Empty until the order is settled."""
+    rows = session.scalars(select(LedgerEntry).where(LedgerEntry.order_id == order_id, LedgerEntry.kind == "PROVIDER_EARNING"))
+    return {row.account: row.amount_paise for row in rows}
+
+
 def expired_capture(session: Session, order: PaymentOrder) -> bool:
     """Only this capture account is automatically refundable while under review. Never edit the signed quote."""
     return order.status in (NEEDS_REVIEW, REFUNDED) and session.scalar(select(LedgerEntry.id).where(
@@ -375,7 +381,7 @@ class RazorpayRail:
         order = self._get(session, order_id)
         budget, fee, gst = order.quote["provider_budget_paise"], order.quote["ekido_fee_paise"], order.quote["gst_paise"]
         if order.status == SETTLED:
-            if self._earnings(session, order) == dict(payouts):
+            if provider_earnings(session, order.id) == dict(payouts):
                 return order  # the same settlement again: nothing to do
             raise PaymentError("ALREADY_SETTLED", "this order was already settled with a different split", 409)
         if order.status != HELD:
@@ -475,10 +481,6 @@ class RazorpayRail:
     def _add(self, session: Session, order: PaymentOrder, kind: str, account: str, amount: int) -> None:
         session.add(LedgerEntry(order_id=order.id, kind=kind, account=account, amount_paise=amount))
         session.flush()
-
-    def _earnings(self, session: Session, order: PaymentOrder) -> dict[str, int]:
-        rows = session.scalars(select(LedgerEntry).where(LedgerEntry.order_id == order.id, LedgerEntry.kind == "PROVIDER_EARNING"))
-        return {row.account: row.amount_paise for row in rows}
 
     def _confirmed_at_gateway(self, order: PaymentOrder) -> bool:
         """Razorpay's payment *list* can lag a few seconds behind a payment that exists, so before calling an order missing, ask for its payment

@@ -296,6 +296,25 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             own(session, who, job_id)
         return view(job_id, detail=True)
 
+    @router.get("/jobs/{job_id}/proof", tags=["jobs"])
+    def job_proof(job_id: str, who: Principal = Depends(principal)) -> dict[str, Any]:
+        """Hashes, and where they are on the chain. `none` before the job is paid out (and for a refunded one), `waiting` until its batch is
+        written. It never says who trained the model: the split is only in it as a salted hash."""
+        with Session(engine) as session:
+            own(session, who, job_id)
+        try:
+            found = read(f"/jobs/{urllib.parse.quote(job_id, safe='')}/proof")
+        except AccountError as exc:
+            if exc.status == 404:
+                return {"status": "none"}
+            raise
+        batch = found.get("batch") if isinstance(found, dict) else None
+        if not isinstance(batch, dict):
+            raise AccountError("UNAVAILABLE", "Training status isn't reachable right now. Try again in a minute.", 502)
+        if batch.get("status") != "ANCHORED":
+            return {"status": "waiting"}
+        return {"status": "anchored", **{k: found[k] for k in ("record", "index", "tree_size", "path", "batch")}}
+
     def watcher(token: str | None, job_id: str) -> str:
         """The signed-in person, if they may see this job right now. Raises AccountError otherwise."""
         with Session(engine) as session:

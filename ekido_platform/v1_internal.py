@@ -24,7 +24,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from . import data_lock, privacy, v1_distill, v1_inference_authority
-from .payments import PaymentError, PaymentOrder, RazorpayRail
+from .payments import PaymentError, PaymentOrder, RazorpayRail, provider_earnings
 
 
 class LinkJob(BaseModel):
@@ -127,9 +127,11 @@ def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRai
 
     @router.get("/payments/jobs/{job_id}", dependencies=[Depends(guard)])
     def job_order(job_id: str, session: Session = Depends(db)) -> dict[str, Any]:
-        """What the Coordinator needs to split a paid order: the status and the whole-paise budget for providers."""
+        """What the Coordinator needs to split a paid order (the status and the whole-paise budget for providers) and to record its proof
+        (the hash of the quote that was paid and, once settled, the split in our books)."""
         order = order_for_job(session, job_id)
-        return {"order_id": order.id, "status": order.status, "provider_budget_paise": order.quote["provider_budget_paise"]}
+        return {"order_id": order.id, "status": order.status, "provider_budget_paise": order.quote["provider_budget_paise"],
+                "terms_hash": order.terms_hash, "payouts": provider_earnings(session, order.id)}
 
     @router.post("/payments/jobs/{job_id}/settle", dependencies=[Depends(guard)])
     def settle(job_id: str, body: Settle, session: Session = Depends(db)) -> dict[str, Any]:

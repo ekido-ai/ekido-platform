@@ -134,7 +134,7 @@ class Payments(Base):
 
     def test_the_coordinator_can_read_the_budget_it_must_split(self):
         order_id, q = self.order(job_id="job-1")
-        self.assertEqual(self.client.get("/internal/payments/jobs/job-1", headers=H).json(), {"order_id": order_id, "status": "HELD", "provider_budget_paise": q["provider_budget_paise"]})
+        self.assertEqual(self.client.get("/internal/payments/jobs/job-1", headers=H).json(), {"order_id": order_id, "status": "HELD", "provider_budget_paise": q["provider_budget_paise"], "terms_hash": q["terms_hash"], "payouts": {}})
         self.assertEqual(self.client.get("/internal/payments/jobs/nobody", headers=H).status_code, 404)
         self.assertEqual(self.client.get("/internal/payments/jobs/job-1").status_code, 404)
 
@@ -147,6 +147,15 @@ class Payments(Base):
         different = self.client.post("/internal/payments/jobs/job-1/settle", headers=H, json={"payouts": {"x": q["provider_budget_paise"]}})
         self.assertEqual((different.status_code, different.json()["detail"]["error"]), (409, "ALREADY_SETTLED"))
         self.assertEqual(self.gateway.refunds, [])
+
+    def test_the_coordinator_reads_what_a_proof_needs_from_the_books(self):
+        _, q = self.order(job_id="job-1")
+        before = self.client.get("/internal/payments/jobs/job-1", headers=H).json()
+        self.assertEqual((before["terms_hash"], before["payouts"]), (q["terms_hash"], {}))  # nobody is paid yet
+        split = {"prov-a": q["provider_budget_paise"] - 1, "prov-b": 1}
+        self.assertEqual(self.client.post("/internal/payments/jobs/job-1/settle", headers=H, json={"payouts": split}).status_code, 200)
+        after = self.client.get("/internal/payments/jobs/job-1", headers=H).json()
+        self.assertEqual((after["status"], after["terms_hash"], after["payouts"]), ("SETTLED", q["terms_hash"], split))
 
     def test_a_split_that_does_not_add_up_is_refused_and_the_order_stays_held(self):
         order_id, q = self.order(job_id="job-1")
