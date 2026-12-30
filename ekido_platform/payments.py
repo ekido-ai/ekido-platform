@@ -401,9 +401,9 @@ class RazorpayRail:
     def refund(self, session: Session, order_id: str, reason: str = "quality check failed") -> PaymentOrder:
         """Return the full amount for a late payment or a failed or cancelled job. Safe to call again."""
         # SQLite ignores FOR UPDATE. Take its write lock before checking an interrupted refund.
-        if reason == EXPIRED_QUOTE and session.get_bind().dialect.name == "sqlite":
-            session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id, PaymentOrder.status == NEEDS_REVIEW)
-                            .values(status=NEEDS_REVIEW))
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id).values(status=PaymentOrder.status)
+                            .execution_options(synchronize_session=False))
         order = self._get(session, order_id, lock=True)
         if order.status == REFUNDED:
             return order
