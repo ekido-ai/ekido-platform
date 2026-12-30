@@ -1,9 +1,11 @@
 """The /v1 account routes end to end: email sign-in, the session cookie, teams and API keys."""
 import re
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from ekido_platform.v1_accounts import LogEmail, NoEmail
 from ekido_platform.main import Settings, create_app
 
 SITE = "https://ekido.example"
@@ -50,6 +52,15 @@ class V1Accounts(unittest.TestCase):
     @staticmethod
     def other(code):
         return f"{(int(code) + 1) % 1_000_000:06d}"
+
+    def test_failed_sends_keep_the_previous_code_and_count_towards_quota(self):
+        code = self.code()
+        with patch.object(LogEmail, "send_login_link", NoEmail.send_login_link):
+            for status in (503, 503, 503, 503, 429):
+                answer = self.client.post("/v1/auth/email/start", json={"email": "asha@example.com"})
+                self.assertEqual(answer.status_code, status)
+        self.assertEqual(self.try_code(code).status_code, 200)
+        self.assertEqual(self.try_code(code).status_code, 401)
 
     def test_the_code_signs_in_once(self):
         code = self.code()

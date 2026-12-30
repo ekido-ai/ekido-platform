@@ -129,18 +129,20 @@ def make_setup_code(session: Session, email: str, now: datetime | None = None) -
 
 
 def check_setup_code(session: Session, email: str, code: str, now: datetime | None = None) -> AdminSetupCode:
-    """The code's row if it is right. A try is counted and saved before the code is looked at."""
+    """The code's row if it is right. Reserve a try before comparing, and keep it only for a mistake."""
     now = now or utcnow()
     wrong = AccountError("SETUP_CODE_WRONG", "This setup code is wrong or has expired. Make a new one on the server.", 403)
     row = session.scalar(select(AdminSetupCode).where(AdminSetupCode.email == email).order_by(AdminSetupCode.created_at.desc()).limit(1))
     if row is None or row.used_at is not None or _aware(row.expires_at) <= now:
         raise wrong
-    counted = session.execute(update(AdminSetupCode).where(AdminSetupCode.id == row.id, AdminSetupCode.tries < SETUP_TRIES).values(tries=AdminSetupCode.tries + 1))
-    session.commit()
+    counted = session.execute(update(AdminSetupCode).where(AdminSetupCode.id == row.id, AdminSetupCode.used_at.is_(None),
+                                                          AdminSetupCode.tries < SETUP_TRIES).values(tries=AdminSetupCode.tries + 1))
     typed = "".join(c for c in (code or "").upper() if c.isalnum())
     typed = "-".join(typed[i:i + 5] for i in range(0, len(typed), 5))
     if counted.rowcount != 1 or not secrets.compare_digest(row.code_hash, _hash(f"{email}:{typed}")):
+        session.commit()
         raise wrong
+    session.rollback()
     return row
 
 
