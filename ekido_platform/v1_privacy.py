@@ -24,8 +24,13 @@ class ConsentBody(BaseModel):
     policy_version: str = ""
 
 
+class DeletionStatusBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    receipt: Any = None  # checked inside the route so malformed and wrong codes give the same 404
+
+
 def build_privacy_router(engine: Engine, principal: Callable, *, exporters: dict | None = None, org_erasers: list | None = None, job_checks: list | None = None,
-                         on_erased: Callable | None = None) -> APIRouter:
+                         on_erased: Callable | None = None, status_allowed: Callable[[Request], bool] = lambda _: True) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -52,11 +57,23 @@ def build_privacy_router(engine: Engine, principal: Callable, *, exporters: dict
 
     @router.delete("/me", status_code=202)
     def delete_me(request: Request, who: Principal = Depends(signed_in), session: Session = Depends(db)) -> JSONResponse:
-        request_row = privacy.request_deletion(session, who.user_id, org_erasers, job_checks=job_checks)
+        request_row, receipt = privacy.request_deletion_with_receipt(session, who.user_id, org_erasers, job_checks=job_checks)
         if on_erased is not None:
             on_erased()  # the deleted person's sessions and keys must stop working now, not when a cache entry expires
-        response = JSONResponse({"status": request_row.status, "due_by": privacy._iso(request_row.due_at)}, status_code=202)
+        body: dict[str, Any] = {"status": request_row.status, "due_by": privacy._iso(request_row.due_at)}
+        if receipt is not None:
+            body["receipt"] = receipt
+        response = JSONResponse(body, status_code=202, headers={"Cache-Control": "no-store"})
         response.delete_cookie(COOKIE, path="/")  # every session of theirs is already gone
         return response
+
+    @router.post("/account-deletions/status")
+    def account_deletion_status(body: DeletionStatusBody, request: Request, session: Session = Depends(db)) -> JSONResponse:
+        if not status_allowed(request):
+            raise AccountError("RATE_LIMITED", "Too many deletion status checks from here. Wait ten minutes.", 429, {"retry_after": 600})
+        found = privacy.receipt_status(session, body.receipt)
+        if found is None:
+            raise AccountError("NOT_FOUND", "No matching deletion receipt was found.", 404)
+        return JSONResponse(found, headers={"Cache-Control": "no-store"})
 
     return router

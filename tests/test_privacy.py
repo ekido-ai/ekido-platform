@@ -427,5 +427,284 @@ def func_count():
     return func.count(ApiKey.id)
 
 
+class ReceiptTests(Base):
+    INTERNAL = {"X-Internal-Token": "internal-test-token"}
+
+    def make_app(self, *, status_limit=20):
+        settings = Settings(database_url="sqlite://", _env_file=None, email_sender="log", site_url=SITE, cors_origins=[SITE], session_cookie_secure=False,
+                            internal_token="internal-test-token", deletion_status_checks_per_visitor=status_limit,
+                            razorpay_key_id="rzp_test_abc", razorpay_key_secret="s", razorpay_webhook_secret="w", razorpay_plan_starter="plan_s", razorpay_plan_business="plan_b")
+        self.app = create_app(settings)
+        self.gateway = FakeSubscriptions()
+        self.app.state.plans.gateway = self.gateway
+        self.coordinator = FakeCoordinator()
+        self.app.state.coordinator_get = self.coordinator
+        self.engine = self.app.state.engine
+        self.clients = {}
+
+    def setUp(self):
+        self.make_app()
+
+    def setup_with_jobs(self, email="asha@example.com", name="Asha Traders", jobs=("job-1", "job-2")):
+        org = self.make_org(email, name)
+        with Session(self.engine) as s:
+            s.add_all([JobOwner(job_id=j, org_id=org) for j in jobs])
+            s.commit()
+        return org
+
+    def status(self, receipt, client=None):
+        return (client or TestClient(self.app)).post("/v1/account-deletions/status", json={"receipt": receipt})
+
+    def test_scheduled_then_done_and_only_safe_fields_are_returned(self):
+        self.setup_with_jobs()
+        deleted = self.client().delete("/v1/me")
+        self.assertEqual(deleted.status_code, 202)
+        self.assertEqual(deleted.headers.get("cache-control"), "no-store")
+        receipt = deleted.json()["receipt"]
+        # 32 base32 chars = 160 random bits, formatted as 8 groups of 4 for copying.
+        self.assertRegex(receipt, r"^[A-Z2-7]{4}(-[A-Z2-7]{4}){7}$")
+
+        anon = TestClient(self.app)
+        first = self.status(receipt, anon)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers.get("cache-control"), "no-store")
+        self.assertEqual(set(first.json()), {"status", "requested_at", "completed_at"})
+        self.assertEqual((first.json()["status"], first.json()["completed_at"]), ("scheduled", None))
+        dumped = json.dumps(first.json()).lower()
+        for hidden in ("asha", "example.com", "traders", "job-1", "job-2", "due_by", "receipt", "erasure_tasks", "count"):
+            self.assertNotIn(hidden, dumped)
+
+        # Copying lowercase or with spaces instead of hyphens still works.
+        self.assertEqual(self.status("  " + receipt.lower().replace("-", " ") + "\n", anon).status_code, 200)
+
+        # Finishing one of two tasks stays scheduled (never done while one waits).
+        tasks = anon.get("/internal/erasure/tasks", headers=self.INTERNAL).json()
+        self.assertEqual(len(tasks), 2)
+        anon.post(f"/internal/erasure/tasks/{tasks[0]['id']}/complete", headers=self.INTERNAL)
+        mid = self.status(receipt, anon).json()
+        self.assertEqual((mid["status"], mid["completed_at"]), ("scheduled", None))
+
+        # Finishing the last task moves it to done with a finish time.
+        anon.post(f"/internal/erasure/tasks/{tasks[1]['id']}/complete", headers=self.INTERNAL)
+        done = self.status(receipt, anon).json()
+        self.assertEqual(set(done), {"status", "requested_at", "completed_at"})
+        self.assertEqual(done["status"], "done")
+        self.assertIsNotNone(done["completed_at"])
+
+    def test_a_deletion_with_no_erasure_tasks_is_done_at_once(self):
+        self.client("solo@example.com")
+        receipt = self.client("solo@example.com").delete("/v1/me").json()["receipt"]
+        body = self.status(receipt).json()
+        self.assertEqual(body["status"], "done")
+        self.assertIsNotNone(body["completed_at"])
+
+    def test_a_failed_or_waiting_or_overdue_erasure_is_never_done(self):
+        self.setup_with_jobs(jobs=("job-1",))
+        receipt = self.client().delete("/v1/me").json()["receipt"]
+        anon = TestClient(self.app)
+        task_id = anon.get("/internal/erasure/tasks", headers=self.INTERNAL).json()[0]["id"]
+
+        # Internal failure keeps status PENDING and increments attempts.
+        self.assertEqual(anon.post(f"/internal/erasure/tasks/{task_id}/failed", headers=self.INTERNAL).json()["attempts"], 1)
+        body = self.status(receipt, anon).json()
+        self.assertEqual((body["status"], body["completed_at"]), ("needs_attention", None))
+
+        # Even if DeletionRequest.status were marked DONE, a task not DONE prevents "done".
+        with Session(self.engine) as s:
+            row = s.scalar(select(privacy.DeletionRequest))
+            row.status = privacy.DONE
+            row.completed_at = datetime.now(timezone.utc)
+            task = s.get(privacy.ErasureTask, task_id)
+            task.status = "FAILED"
+            s.commit()
+        body = self.status(receipt, anon).json()
+        self.assertEqual((body["status"], body["completed_at"]), ("needs_attention", None))
+
+        # Reset to a normal pending task that is past its 30-day deadline -> needs_attention.
+        with Session(self.engine) as s:
+            row = s.scalar(select(privacy.DeletionRequest))
+            row.status = privacy.SCHEDULED
+            row.completed_at = None
+            row.due_at = datetime.now(timezone.utc) - timedelta(days=1)
+            task = s.get(privacy.ErasureTask, task_id)
+            task.status = privacy.PENDING
+            task.attempts = 0
+            s.commit()
+        self.assertEqual(self.status(receipt, anon).json()["status"], "needs_attention")
+
+        # Once the task finishes, the deletion is done.
+        anon.post(f"/internal/erasure/tasks/{task_id}/complete", headers=self.INTERNAL)
+        done = self.status(receipt, anon).json()
+        self.assertEqual(done["status"], "done")
+        self.assertIsNotNone(done["completed_at"])
+
+    def test_wrong_malformed_and_expired_codes_give_identical_404(self):
+        self.client("old@example.com")
+        expired = self.client("old@example.com").delete("/v1/me").json()["receipt"]
+        # Still works just before 90 days.
+        with Session(self.engine) as s:
+            row = s.scalar(select(privacy.DeletionRequest))
+            row.completed_at = datetime.now(timezone.utc) - timedelta(days=89, hours=23)
+            s.commit()
+        self.assertEqual(self.status(expired).status_code, 200)
+        # Stops working at 90 days.
+        with Session(self.engine) as s:
+            row = s.scalar(select(privacy.DeletionRequest))
+            row.completed_at = datetime.now(timezone.utc) - timedelta(days=90, seconds=1)
+            s.commit()
+
+        other_valid, _ = privacy._new_receipt()
+        cases = [other_valid, expired, "", "   ", "not-a-code", "0" * 32, "A" * 31, "A" * 500, 12345, None, ["code"]]
+        anon = TestClient(self.app)
+        answers = []
+        for value in cases:
+            with self.subTest(value=repr(value)[:40]):
+                res = self.status(value, anon)
+                self.assertEqual(res.status_code, 404)
+                answers.append(res.json())
+        self.assertEqual(len({json.dumps(a, sort_keys=True) for a in answers}), 1)
+
+    def test_the_erasure_task_poll_clears_only_expired_finished_receipts(self):
+        self.client("expired@example.com")
+        expired = self.client("expired@example.com").delete("/v1/me").json()["receipt"]
+        self.client("recent@example.com")
+        recent = self.client("recent@example.com").delete("/v1/me").json()["receipt"]
+        self.setup_with_jobs("pending@example.com", "Pending Co", jobs=("job-p",))
+        pending = self.client("pending@example.com").delete("/v1/me").json()["receipt"]
+
+        with Session(self.engine) as s:
+            rows = list(s.scalars(select(privacy.DeletionRequest)))
+            expired_row = next(r for r in rows if r.receipt_hash == privacy._receipt_hash(privacy._normalise_receipt(expired)))
+            recent_row = next(r for r in rows if r.receipt_hash == privacy._receipt_hash(privacy._normalise_receipt(recent)))
+            expired_row.completed_at = datetime.now(timezone.utc) - timedelta(days=91)
+            recent_row.completed_at = datetime.now(timezone.utc) - timedelta(days=10)
+            expired_id, recent_id = expired_row.id, recent_row.id
+            s.commit()
+
+        anon = TestClient(self.app)
+        listed = anon.get("/internal/erasure/tasks", headers=self.INTERNAL)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual([t["ref"] for t in listed.json()], ["job-p"])
+        with Session(self.engine) as s:
+            self.assertIsNone(s.get(privacy.DeletionRequest, expired_id).receipt_hash)
+            self.assertIsNotNone(s.get(privacy.DeletionRequest, recent_id).receipt_hash)
+            self.assertEqual(self.count(privacy.DeletionRequest), 3)  # deletion records remain
+        self.assertEqual(self.status(expired, anon).status_code, 404)
+        self.assertEqual(self.status(recent, anon).status_code, 200)
+        self.assertEqual(self.status(pending, anon).status_code, 200)
+
+    def test_status_checks_are_rate_limited(self):
+        self.make_app(status_limit=2)
+        self.client("asha@example.com")
+        receipt = self.client("asha@example.com").delete("/v1/me").json()["receipt"]
+        anon = TestClient(self.app)
+        first = self.status(receipt, anon)
+        second = self.status("not-a-code", anon)
+        third = self.status(receipt, anon)
+        self.assertEqual((first.status_code, second.status_code, third.status_code), (200, 404, 429))
+        self.assertEqual(third.headers.get("retry-after"), "600")
+        self.assertEqual(third.json()["error"], "RATE_LIMITED")
+
+    def test_delete_twice_does_not_break_or_reveal_an_old_code(self):
+        self.setup_with_jobs()
+        uid = self.user_id("asha@example.com")
+        with Session(self.engine) as s:
+            first_row, first_code = privacy.request_deletion_with_receipt(s, uid)
+            saved_hash = first_row.receipt_hash
+            second_row, second_code = privacy.request_deletion_with_receipt(s, uid)
+            self.assertEqual(first_row.id, second_row.id)
+            self.assertIsNotNone(first_code)
+            self.assertIsNone(second_code)
+            self.assertEqual(second_row.receipt_hash, saved_hash)
+            self.assertEqual(len(privacy.pending_tasks(s)), 2)
+
+        # Through HTTP, the first delete signs the person out, so a second delete is 401.
+        ravi = self.client("ravi@example.com")
+        self.assertEqual(ravi.delete("/v1/me").status_code, 202)
+        self.assertEqual(ravi.delete("/v1/me").status_code, 401)
+
+    def test_the_code_is_never_stored_in_plain_or_logged(self):
+        self.setup_with_jobs()
+        with self.assertLogs("ekido.request", level="INFO") as req_logs:
+            deleted = self.client().delete("/v1/me")
+            receipt = deleted.json()["receipt"]
+            raw = receipt.replace("-", "")
+            self.assertEqual(self.status(receipt).status_code, 200)
+            self.assertEqual(self.status("wrong-" + receipt).status_code, 404)
+
+        combined_logs = "\n".join(req_logs.output)
+        self.assertNotIn(receipt, combined_logs)
+        self.assertNotIn(raw, combined_logs)
+        self.assertNotIn(receipt.lower(), combined_logs)
+
+        with Session(self.engine) as s:
+            row = s.scalar(select(privacy.DeletionRequest))
+            self.assertEqual(row.receipt_hash, privacy._receipt_hash(raw))
+            dumped = json.dumps({"id": row.id, "user_id": row.user_id, "summary": row.summary, "receipt_hash": row.receipt_hash})
+            self.assertNotIn(receipt, dumped)
+            self.assertNotIn(raw, dumped)
+
+    def test_another_persons_code_shows_only_their_deletion_state_without_identity(self):
+        self.setup_with_jobs("asha@example.com", "Asha Traders", jobs=("job-a",))
+        self.client("ravi@example.com")
+        asha_receipt = self.client("asha@example.com").delete("/v1/me").json()["receipt"]
+        ravi_receipt = self.client("ravi@example.com").delete("/v1/me").json()["receipt"]
+        self.assertNotEqual(asha_receipt, ravi_receipt)
+        asha_view = self.status(asha_receipt, TestClient(self.app)).json()
+        ravi_view = self.status(ravi_receipt, TestClient(self.app)).json()
+        self.assertEqual(asha_view["status"], "scheduled")
+        self.assertEqual(ravi_view["status"], "done")
+        for forbidden in ("asha", "ravi", "traders", "job-a"):
+            self.assertNotIn(forbidden, json.dumps(asha_view).lower())
+            self.assertNotIn(forbidden, json.dumps(ravi_view).lower())
+
+    def test_migration_0020_runs_up_and_down_on_a_table_with_rows(self):
+        import importlib.util
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from sqlalchemy import create_engine, inspect, text
+
+        path = Path(__file__).resolve().parents[1] / "alembic/versions/0020_deletion_receipt.py"
+        spec = importlib.util.spec_from_file_location("m0020", path)
+        module = importlib.util.module_from_spec(spec)
+        engine = create_engine("sqlite://")
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE TABLE deletion_requests (id VARCHAR(36) PRIMARY KEY, created_at DATETIME NOT NULL, user_id VARCHAR(36) NOT NULL, "
+                "due_at DATETIME NOT NULL, completed_at DATETIME, status VARCHAR(12) NOT NULL, summary JSON NOT NULL)"
+            ))
+            conn.execute(text(
+                "INSERT INTO deletion_requests VALUES ('d1', '2026-01-01 00:00:00', 'u1', '2026-01-31 00:00:00', NULL, 'SCHEDULED', '{}')"
+            ))
+            conn.execute(text(
+                "INSERT INTO deletion_requests VALUES ('d2', '2026-01-02 00:00:00', 'u2', '2026-02-01 00:00:00', '2026-01-03 00:00:00', 'DONE', '{}')"
+            ))
+
+            class FakeOp:
+                def add_column(self, table, col):
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col.name} VARCHAR(64)"))
+
+                def create_index(self, name, table, cols, unique=False):
+                    u = "UNIQUE " if unique else ""
+                    conn.execute(text(f"CREATE {u}INDEX {name} ON {table} ({', '.join(cols)})"))
+
+                def drop_index(self, name, table_name=None):
+                    conn.execute(text(f"DROP INDEX {name}"))
+
+                def drop_column(self, table, name):
+                    conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {name}"))
+
+            with patch.dict(sys.modules, {"alembic": type("A", (), {"op": FakeOp()})()}):
+                spec.loader.exec_module(module)
+                module.upgrade()
+                self.assertIn("receipt_hash", [c["name"] for c in inspect(conn).get_columns("deletion_requests")])
+                self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM deletion_requests WHERE receipt_hash IS NULL")).scalar(), 2)
+                module.downgrade()
+                self.assertNotIn("receipt_hash", [c["name"] for c in inspect(conn).get_columns("deletion_requests")])
+                self.assertEqual(conn.execute(text("SELECT COUNT(*) FROM deletion_requests")).scalar(), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
