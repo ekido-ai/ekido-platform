@@ -39,7 +39,7 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, DateTime, Integer, LargeBinary, String, delete, select, update
+from sqlalchemy import JSON, DateTime, Integer, LargeBinary, String, delete, func, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, Session, defer, mapped_column
 
@@ -50,7 +50,7 @@ from ekido_core.recipes import recipe
 from . import accounts, data_lock
 from .accounts import AccountError, JobOwner, Principal
 from .models import Base, Timestamped, utcnow
-from .payments import HELD, PaymentError, PaymentOrder
+from .payments import HELD, NEEDS_REVIEW, REFUNDED, LedgerEntry, PaymentError, PaymentOrder
 from .v1_datasets import Dataset, Quote, dataset_bytes, json_line, recipe_job, split_rows
 from .v1_jobs import activate_linked_job, activate_new_job, cancel_quietly, claim_marker, create_paid_job, is_stale_claim, job_state, release_claim, uncertain_error
 
@@ -149,10 +149,56 @@ def generation_request(quote: dict, dataset: Dataset, *, attempt: int, wrapper: 
 
 
 def own(session: Session, org_id: str, distillation_id: str, *, for_update: bool = False) -> Distillation:
-    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)], with_for_update=for_update)
+    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)], with_for_update=for_update,
+                      populate_existing=for_update)
     if row is None or row.org_id != org_id:
         raise AccountError("NOT_FOUND", "No such distillation.", 404)
     return row
+
+
+def _lock_for_review(session: Session, org_id: str, distillation_id: str) -> Distillation:
+    # On Postgres, FOR UPDATE serializes concurrent remove/restore/approve on this row.
+    # On SQLite, FOR UPDATE is ignored; end the read-only role check so the no-op UPDATE takes a clean write lock before reading `removed`.
+    if session.get_bind().dialect.name == "sqlite":
+        session.rollback()
+        session.execute(update(Distillation).where(Distillation.id == distillation_id, Distillation.org_id == org_id,
+                                                   Distillation.state == REVIEW).values(state=REVIEW))
+    return own(session, org_id, distillation_id, for_update=True)
+
+
+def _edit_removed(session: Session, org_id: str, distillation_id: str, indices: list[int], *, restore: bool) -> Distillation:
+    row = _lock_for_review(session, org_id, distillation_id)
+    action = "put back" if restore else "marked wrong"
+    if row.state != REVIEW:
+        raise AccountError("NOT_IN_REVIEW", f"Rows can only be {action} while the examples are being reviewed; this is {row.state}.", 409)
+    if any(i not in (row.sample or []) for i in indices):
+        raise AccountError("NOT_IN_SAMPLE", f"Only the rows shown for review can be {action}.", 422)
+    current = set(row.removed or [])
+    row.removed = sorted(current - set(indices) if restore else current | set(indices))
+    session.commit()
+    return row
+
+
+def _refund_view(session: Session, row: Distillation) -> dict[str, Any] | None:
+    """What payments.py actually records about the money for a FAILED or REJECTED set. Never says refunded without a matching ledger entry."""
+    if row.state not in (REJECTED, FAILED):
+        return None
+    order = session.get(PaymentOrder, row.order_id)
+    if order is None:
+        return None
+    refunded_paise = -(session.scalar(
+        select(func.coalesce(func.sum(LedgerEntry.amount_paise), 0))
+        .where(LedgerEntry.order_id == order.id, LedgerEntry.kind == "REFUND")
+    ) or 0)
+    if order.status == REFUNDED and order.amount_paise > 0 and refunded_paise == order.amount_paise:
+        return {"status": "refunded", "amount_paise": refunded_paise}
+    if order.status == REFUNDED:
+        return {"status": "pending", "amount_paise": order.amount_paise}
+    if order.status == HELD and not (order.job_id and not order.job_id.startswith("claim-")):
+        return {"status": "retry", "amount_paise": order.amount_paise}
+    if order.status == NEEDS_REVIEW:
+        return {"status": "pending", "amount_paise": order.amount_paise}
+    return {"status": "none", "amount_paise": 0}
 
 
 def generated_rows(row: Distillation, wrapper: data_lock.IdentityWrapper | None) -> list[dict]:
@@ -359,18 +405,29 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
     @router.get("/orgs/{org_id}/distillations/{distillation_id}", tags=["jobs"])
     def show(org_id: str, distillation_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin", "member")
-        return view(own(session, org_id, distillation_id), with_sample=True, wrapper=wrapper)
+        row = own(session, org_id, distillation_id)
+        out = view(row, with_sample=True, wrapper=wrapper)
+        out["created_at"] = row.created_at.isoformat()
+        dataset = session.get(Dataset, row.dataset_id)
+        if dataset is not None:
+            source, target = recipe(dataset.recipe_id).columns
+            out["recipe_id"] = dataset.recipe_id
+            out["columns"] = {"input": source, "answer": target}
+        refund = _refund_view(session, row)
+        if refund is not None:
+            out["refund"] = refund
+        return out
 
     @router.post("/orgs/{org_id}/distillations/{distillation_id}/remove", tags=["jobs"])
     def remove(org_id: str, distillation_id: str, body: RemoveBody, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin")
-        row = own(session, org_id, distillation_id)
-        if row.state != REVIEW:
-            raise AccountError("NOT_IN_REVIEW", f"Rows can only be marked wrong while the examples are being reviewed; this is {row.state}.", 409)
-        if any(i not in (row.sample or []) for i in body.indices):
-            raise AccountError("NOT_IN_SAMPLE", "Only the rows shown for review can be marked wrong.", 422)
-        row.removed = sorted(set(row.removed or []) | set(body.indices))
-        session.commit()
+        row = _edit_removed(session, org_id, distillation_id, body.indices, restore=False)
+        return view(row, with_sample=True, wrapper=wrapper)
+
+    @router.post("/orgs/{org_id}/distillations/{distillation_id}/restore", tags=["jobs"])
+    def restore(org_id: str, distillation_id: str, body: RemoveBody, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
+        accounts.require_role(session, who, org_id, "owner", "admin")
+        row = _edit_removed(session, org_id, distillation_id, body.indices, restore=True)
         return view(row, with_sample=True, wrapper=wrapper)
 
     @router.post("/orgs/{org_id}/distillations/{distillation_id}/regenerate", tags=["jobs"])
@@ -398,7 +455,7 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
     @router.post("/orgs/{org_id}/distillations/{distillation_id}/approve", status_code=201, tags=["jobs"])
     def approve(org_id: str, distillation_id: str, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin")
-        row = own(session, org_id, distillation_id)
+        row = _lock_for_review(session, org_id, distillation_id)
         if row.state not in (REVIEW, APPROVED):
             raise AccountError("NOT_IN_REVIEW", f"Only a set under review can be approved; this is {row.state}.", 409)
         order = session.get(PaymentOrder, row.order_id)
