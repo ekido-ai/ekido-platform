@@ -21,8 +21,13 @@ within 30 days of the request (`overdue` lists any that are late).
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import io
 import json
+import re
+import secrets
 import urllib.parse
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -37,6 +42,8 @@ from .v1_my_devices import UserDevice
 
 PURPOSES = ("account", "training-data-processing", "marketing-email")
 ERASURE_WINDOW = timedelta(days=30)
+RECEIPT_TTL = timedelta(days=90)
+RECEIPT_RE = re.compile(r"^[A-Z2-7]{32}$")
 SCHEDULED, DONE = "SCHEDULED", "DONE"
 PENDING = "PENDING"
 
@@ -50,6 +57,7 @@ class DeletionRequest(Timestamped, Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(12), default=SCHEDULED)
     summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    receipt_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
 
 
 class ErasureTask(Timestamped, Base):
@@ -76,6 +84,23 @@ def _aware(moment: datetime | None) -> datetime | None:
 def _iso(moment: datetime | None) -> str | None:
     moment = _aware(moment)
     return moment.isoformat() if moment else None
+
+
+def _new_receipt() -> tuple[str, str]:
+    """A 160-bit receipt code grouped for copying, and the SHA-256 hex digest we store instead of it."""
+    raw = base64.b32encode(secrets.token_bytes(20)).decode("ascii")
+    return "-".join(raw[i:i + 4] for i in range(0, 32, 4)), _receipt_hash(raw)
+
+
+def _normalise_receipt(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 128:
+        return None
+    cleaned = re.sub(r"[\s-]+", "", value).upper()
+    return cleaned if RECEIPT_RE.fullmatch(cleaned) else None
+
+
+def _receipt_hash(normalised: str) -> str:
+    return hashlib.sha256(normalised.encode("ascii")).hexdigest()
 
 
 # ---------------------------------------------------------------------------------------------------- consent
@@ -212,13 +237,25 @@ def request_deletion(session: Session, user_id: str, org_erasers: list[OrgEraser
     """Erase a person now and schedule the rest. All or nothing: if anything refuses or fails, nothing is deleted.
 
     `job_checks` run first, with the ids of the jobs of every team that would be erased; one of them raises to refuse (see `refuse_while_jobs_run`)."""
+    request, _ = _request_deletion(session, user_id, org_erasers=org_erasers, now=now, job_checks=job_checks, with_receipt=False)
+    return request
+
+
+def request_deletion_with_receipt(session: Session, user_id: str, org_erasers: list[OrgEraser] | None = None, now: datetime | None = None,
+                                  job_checks: list[Callable[[list[str]], None]] | None = None) -> tuple[DeletionRequest, str | None]:
+    """Same as `request_deletion`, and on the first call returns a one-time receipt code whose SHA-256 is saved on the record."""
+    return _request_deletion(session, user_id, org_erasers=org_erasers, now=now, job_checks=job_checks, with_receipt=True)
+
+
+def _request_deletion(session: Session, user_id: str, *, org_erasers: list[OrgEraser] | None = None, now: datetime | None = None,
+                      job_checks: list[Callable[[list[str]], None]] | None = None, with_receipt: bool = False) -> tuple[DeletionRequest, str | None]:
     now = now or utcnow()
     user = session.get(User, user_id)
     if user is None:
         raise AccountError("NOT_FOUND", "No such account.", 404)
     already = session.scalar(select(DeletionRequest).where(DeletionRequest.user_id == user_id))
     if already is not None:
-        return already  # asking twice does not erase twice
+        return already, None  # asking twice does not erase twice or reveal an old receipt
     memberships = list(session.scalars(select(OrgMember).where(OrgMember.user_id == user_id)))
     erase_orgs: list[str] = []
     for member in memberships:
@@ -233,8 +270,9 @@ def request_deletion(session: Session, user_id: str, org_erasers: list[OrgEraser
         job_ids = list(session.scalars(select(JobOwner.job_id).where(JobOwner.org_id.in_(erase_orgs)).order_by(JobOwner.job_id)))
         for check in job_checks:
             check(job_ids)  # raises AccountError to refuse; nothing has been changed yet
+    receipt, receipt_hash = _new_receipt() if with_receipt else (None, None)
     try:
-        request = DeletionRequest(user_id=user_id, due_at=now + ERASURE_WINDOW, status=SCHEDULED, created_at=now)
+        request = DeletionRequest(user_id=user_id, due_at=now + ERASURE_WINDOW, status=SCHEDULED, created_at=now, receipt_hash=receipt_hash)
         session.add(request)
         session.flush()
         tasks = 0
@@ -267,7 +305,7 @@ def request_deletion(session: Session, user_id: str, org_erasers: list[OrgEraser
     except Exception:
         session.rollback()
         raise
-    return request
+    return request, receipt
 
 
 def pending_tasks(session: Session, limit: int = 100) -> list[ErasureTask]:
@@ -302,3 +340,48 @@ def deletion_status(session: Session, user_id: str) -> dict | None:
     if request is None:
         return None
     return {"status": request.status, "requested_at": _iso(request.created_at), "due_by": _iso(request.due_at), "completed_at": _iso(request.completed_at)}
+
+
+def _public_deletion_status(session: Session, request: DeletionRequest, now: datetime) -> dict[str, str | None]:
+    unfinished = list(session.scalars(select(ErasureTask).where(ErasureTask.deletion_id == request.id, ErasureTask.status != DONE)))
+    if unfinished:
+        needs_attention = any(t.status != PENDING or t.attempts > 0 for t in unfinished) or _aware(request.due_at) < now
+        return {"status": "needs_attention" if needs_attention else "scheduled", "requested_at": _iso(request.created_at), "completed_at": None}
+    if request.status == DONE:
+        return {"status": "done", "requested_at": _iso(request.created_at), "completed_at": _iso(request.completed_at)}
+    if _aware(request.due_at) < now:
+        return {"status": "needs_attention", "requested_at": _iso(request.created_at), "completed_at": None}
+    return {"status": "scheduled", "requested_at": _iso(request.created_at), "completed_at": None}
+
+
+def receipt_status(session: Session, receipt: object, now: datetime | None = None) -> dict[str, str | None] | None:
+    """State of a deletion for a receipt code, or None if the code is malformed, unknown, or expired."""
+    normalised = _normalise_receipt(receipt)
+    if normalised is None:
+        return None
+    digest = _receipt_hash(normalised)
+    request = session.scalar(select(DeletionRequest).where(DeletionRequest.receipt_hash == digest))
+    if request is None or request.receipt_hash is None or not hmac.compare_digest(request.receipt_hash, digest):
+        return None
+    now = _aware(now or utcnow())
+    result = _public_deletion_status(session, request, now)
+    if result["status"] == "done" and request.completed_at is not None and _aware(request.completed_at) + RECEIPT_TTL <= now:
+        return None
+    return result
+
+
+def purge_expired_receipts(session: Session, now: datetime | None = None) -> int:
+    """Clear receipt hashes 90 days after deletion finished. Keeps the deletion record itself; idempotent."""
+    from sqlalchemy import exists, update
+
+    now = _aware(now or utcnow())
+    cutoff = now - RECEIPT_TTL
+    unfinished = exists(select(1).where(ErasureTask.deletion_id == DeletionRequest.id, ErasureTask.status != DONE))
+    result = session.execute(
+        update(DeletionRequest)
+        .where(DeletionRequest.receipt_hash.is_not(None), DeletionRequest.status == DONE,
+               DeletionRequest.completed_at.is_not(None), DeletionRequest.completed_at <= cutoff, ~unfinished)
+        .values(receipt_hash=None)
+    )
+    session.commit()
+    return int(result.rowcount or 0)

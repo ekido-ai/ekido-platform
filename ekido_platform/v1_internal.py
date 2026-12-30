@@ -53,6 +53,7 @@ def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRai
 
     @router.get("/erasure/tasks", dependencies=[Depends(guard)])
     def tasks(limit: int = 100, session: Session = Depends(db)) -> list[dict[str, Any]]:
+        privacy.purge_expired_receipts(session)
         return [task_view(t) for t in privacy.pending_tasks(session, min(max(limit, 1), 500))]
 
     @router.post("/erasure/tasks/{task_id}/complete", dependencies=[Depends(guard)])

@@ -81,6 +81,8 @@ class Settings(BaseSettings):
     admin_emails: list[str] = []
     # Sign-in emails one visitor (address) can ask for in ten minutes, whatever addresses they go to.
     sign_in_emails_per_visitor: int = Field(default=20, ge=1, le=100_000)
+    # Deletion receipt checks one visitor (address) can make in ten minutes.
+    deletion_status_checks_per_visitor: int = Field(default=20, ge=1, le=100_000)
     # Razorpay, test mode only (ticket C7). The key id is public; the secret and the webhook secret come from the environment
     # (AWS SSM on the servers) and are never in the repo. With any of the three empty, the webhook answers 503.
     razorpay_key_id: str = ""
@@ -262,8 +264,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         session.execute(delete(plans.PlanUsage).where(plans.PlanUsage.org_id == org_id))
         session.execute(delete(plans.TeamPlan).where(plans.TeamPlan.org_id == org_id))
 
+    deletion_status_limiter = SharedRateLimit(cache, settings.deletion_status_checks_per_visitor, 600)
     app.include_router(build_privacy_router(engine, principal, on_erased=cache.forget_callers, exporters={"payments": export_payments, "plans": export_plans, "bulk_runs": export_bulk_runs, "devices": v1_my_devices.export_devices}, org_erasers=[erase_plans, v1_distill.erase_distillations, v1_bulk_runs.erase_bulk_runs],
-                                            job_checks=[privacy.refuse_while_jobs_run(lambda: app.state.coordinator_get)]))
+                                            job_checks=[privacy.refuse_while_jobs_run(lambda: app.state.coordinator_get)],
+                                            status_allowed=lambda request: deletion_status_limiter.allow("deletion_status:" + client_address(request, proxies))))
     @app.exception_handler(AccountError)
     async def account_refused(_: Request, exc: AccountError):
         return error(exc)
