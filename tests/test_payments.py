@@ -434,6 +434,42 @@ class WebhookRaceTests(unittest.TestCase):
         with Session(engine) as session:
             self.assertEqual(session.get(PaymentOrder, order_id).status, REFUNDED)
 
+    def test_settlement_waits_for_refund(self):
+        engine = self._file_engine()
+        gateway = FakeGateway()
+        rail = RazorpayRail(gateway, SECRET)
+        with Session(engine) as session:
+            order = rail.create_order(session, org_id=ORG, quote_id="race", quote=quote())
+            order_id = order.id
+            pid = gateway.pay(order.gateway_order_id)
+            raw = event("payment.captured", gateway.payments[pid])
+            rail.handle_webhook(session, raw, sign(raw))
+        started = threading.Event()
+        results = []
+
+        def settle():
+            with Session(engine) as session:
+                cached = session.get(PaymentOrder, order_id)
+                started.set()
+                try:
+                    results.append(rail.settle(session, cached.id, {"provider": cached.quote["provider_budget_paise"]}).status)
+                except PaymentError as exc:
+                    results.append(exc.code)
+
+        fetch = gateway.fetch_payment
+        thread = threading.Thread(target=settle)
+
+        def during_refund(payment_id):
+            thread.start()
+            self.assertTrue(started.wait(5))
+            return fetch(payment_id)
+
+        gateway.fetch_payment = during_refund
+        with Session(engine) as session:
+            rail.refund(session, order_id)
+        thread.join(10)
+        self.assertEqual(results, ["NOT_HELD"])
+
     def test_two_refunds_of_a_failed_job_at_once_ask_the_gateway_once(self):
         # The Coordinator asks when a job ends, and its timer asks again for every ended job it still sees.
         engine = self._file_engine()
@@ -571,6 +607,13 @@ class WebhookRaceTests(unittest.TestCase):
 
 
 class SettleAndRefundTests(Base):
+    def test_settled_with_refund_is_unbalanced(self):
+        order, _ = self.paid()
+        self.rail.settle(self.session, order.id, self.split())
+        self.rail._add(self.session, order, "REFUND", "", -order.amount_paise)
+        self.session.flush()
+        self.assertFalse(self.rail._balanced(self.session, order))
+
     def test_a_job_that_passes_records_the_payout_split_and_the_books_balance(self):
         order, _ = self.paid()
         split = self.split()

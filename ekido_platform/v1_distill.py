@@ -41,6 +41,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import JSON, DateTime, Integer, LargeBinary, String, delete, func, select, update
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, defer, mapped_column
 
 from ekido_core import distill_contract
@@ -99,6 +100,7 @@ class RemoveBody(BaseModel):
 
 class GenerationFailed(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    generation_job_id: str | None = None
     reason: str = Field(default="the generation job failed", max_length=200)
 
 
@@ -111,6 +113,7 @@ class Generated(BaseModel):
     """What the Coordinator posts when generation finished: the rows file and the verifier's verdict on it."""
 
     model_config = ConfigDict(extra="forbid")
+    generation_job_id: str | None = None
     rows_jsonl: str = Field(max_length=40_000_000)
     passed: bool
     reasons: list[str] = Field(default_factory=list, max_length=40)
@@ -243,7 +246,7 @@ def _start_generation(session: Session, row: Distillation, quote: dict, dataset:
         status, created = coordinator("POST", "/distillations", {"spec": spec, "distillation_id": row.id, "seeds_jsonl": seeds_jsonl})
     except OSError:
         raise AccountError("UNAVAILABLE", "The training service is not reachable. Nothing was charged again; try again.", 503) from None
-    if status not in (200, 201) or not isinstance(created, dict) or not created.get("job_id"):
+    if status not in (200, 201) or not isinstance(created, dict) or not isinstance(created.get("job_id"), str) or not created["job_id"]:
         detail = created.get("detail") if isinstance(created, dict) and isinstance(created.get("detail"), str) else "the service refused it"
         raise AccountError("GENERATION_REFUSED", "The example generation could not start: " + detail[:200], 422 if status in (400, 409, 422) else 502)
     row.generation_job_id = created["job_id"]
@@ -283,11 +286,24 @@ def sweep_stuck_generations(session: Session, rail, *, older_than: timedelta, no
     return {"failed": failed, "refund_errors": errors}
 
 
-def accept_rows(session: Session, distillation_id: str, body: Generated, rail, wrapper: data_lock.IdentityWrapper | None) -> Distillation:
-    """The Coordinator's report that generation finished. Idempotent: a repeat after the state moved on changes nothing."""
-    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)])
+def _lock_generation(session: Session, distillation_id: str, generation_job_id: str | None = None) -> Distillation:
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(update(Distillation).where(Distillation.id == distillation_id).values(state=Distillation.state))
+    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)], with_for_update=True, populate_existing=True)
     if row is None:
         raise AccountError("NOT_FOUND", "No such distillation.", 404)
+    if generation_job_id is not None:
+        if row.generation_job_id is None and row.state == GENERATING:
+            # A lost start reply leaves the job unknown. A stale verdict would discard its rows forever.
+            raise AccountError("UNAVAILABLE", "The generation job is not confirmed yet. Try again.", 503)
+        if row.generation_job_id != generation_job_id:
+            raise AccountError("STALE_GENERATION", "This report is for a different generation job.", 409)
+    return row
+
+
+def accept_rows(session: Session, distillation_id: str, body: Generated, rail, wrapper: data_lock.IdentityWrapper | None) -> Distillation:
+    """The Coordinator's report that generation finished. Idempotent: a repeat after the state moved on changes nothing."""
+    row = _lock_generation(session, distillation_id, body.generation_job_id)
     if row.state != GENERATING:
         if row.state == FAILED:
             _ensure_refunded(session, row, rail)  # a repeat of the same report retries a refund that failed the first time
@@ -325,10 +341,8 @@ def accept_rows(session: Session, distillation_id: str, body: Generated, rail, w
     return row
 
 
-def fail_generation(session: Session, distillation_id: str, reason: str, rail) -> Distillation:
-    row = session.get(Distillation, distillation_id, options=[defer(Distillation.generated)])
-    if row is None:
-        raise AccountError("NOT_FOUND", "No such distillation.", 404)
+def fail_generation(session: Session, distillation_id: str, reason: str, rail, generation_job_id: str | None = None) -> Distillation:
+    row = _lock_generation(session, distillation_id, generation_job_id)
     if row.state != GENERATING:
         if row.state == FAILED:
             _ensure_refunded(session, row, rail)
@@ -373,17 +387,24 @@ def build_distill_router(engine: Engine, principal: Callable, coordinator: Coord
             raise AccountError("NOT_FOUND", "The examples this quote was made for are not here any more.", 404)
         if order.job_id:
             raise AccountError("ALREADY_STARTED", "A training job has already been started from this order.", 409)
-        row = Distillation(org_id=org_id, order_id=order.id, dataset_id=dataset.id, state=GENERATING, regenerations=0)
-        session.add(row)
-        try:
-            session.flush()  # the unique order id is the claim: a second request for this order fails here
-        except Exception:
-            session.rollback()
-            raise AccountError("ALREADY_STARTED", "Example generation has already been started for this order.", 409) from None
+        distillation_id = session.scalar(select(Distillation.id).where(Distillation.order_id == order.id))
+        if distillation_id is None:
+            row = Distillation(org_id=org_id, order_id=order.id, dataset_id=dataset.id, state=GENERATING, regenerations=0)
+            session.add(row)
+            try:
+                session.flush()
+                distillation_id = row.id
+                session.commit()  # The Coordinator uses this id and attempt to find a job after a lost reply.
+            except IntegrityError:
+                session.rollback()
+                raise AccountError("ALREADY_STARTED", "Example generation has already been started for this order.", 409) from None
+        row = _lock_generation(session, distillation_id)
+        if row.state != GENERATING or row.generation_job_id is not None or row.regenerations:
+            raise AccountError("ALREADY_STARTED", "Example generation has already been started for this order.", 409)
         try:
             _start_generation(session, row, quote, dataset, coordinator, wrapper)
         except AccountError as exc:
-            if exc.status != 422:  # not reachable, or its own error: nothing is kept, so asking again can still work
+            if exc.status != 422:  # Keep the same id for the retry.
                 session.rollback()
                 raise
             # A final no. The customer has paid for something that will never start, so the money goes back now.

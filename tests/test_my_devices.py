@@ -44,7 +44,7 @@ class MyDevices(unittest.TestCase):
         self.app = create_app(Settings(database_url="sqlite://", _env_file=None, email_sender="log", site_url=SITE, cors_origins=[SITE], session_cookie_secure=False))
         self.phones, self.down = {}, set()
         now = datetime.now(timezone.utc)
-        self.trainer = {"name": "Asha PC", "status": "online", "gpu_model": "RTX 4060", "currency": "INR", "total_paise": 9000, "complete": True, "jobs": [
+        self.trainer = {"name": "Asha PC", "status": "ONLINE", "gpu_model": "RTX 4060", "currency": "INR", "total_paise": 9000, "complete": True, "jobs": [
             {"job_id": "job-2", "earned_paise": 4000, "at": now.isoformat(), "proof": {"status": "WAITING", "tx_hash": None}},
             {"job_id": "job-1", "earned_paise": 5000, "at": (now - timedelta(days=3)).isoformat(), "proof": {"status": "ANCHORED", "tx_hash": "0xabc"}}]}
         self.app.state.devices_call = lambda method, path, body=None: self.answer("devices", self.phones.get(path.rsplit("/", 1)[-1]))
@@ -81,6 +81,14 @@ class MyDevices(unittest.TestCase):
         self.assertEqual((seen["today_milli_paise"], seen["total_milli_paise"], seen["complete"]), (4_002_000, 9_018_000, True))
         self.assertEqual(seen["devices"][1]["proofs"][1], {"job_id": "job-1", "earned_paise": 5000, "status": "ANCHORED", "tx_hash": "0xabc"})
 
+    def test_settlement_day_and_partial_earnings(self):
+        self.asha.post("/v1/me/devices", json=wallet_link(self.asha_id))
+        latest, old = self.trainer["jobs"]
+        old["settled_at"] = latest["at"]
+        self.trainer.update(jobs=[old], complete=False)
+        seen = self.asha.get("/v1/me/devices").json()
+        self.assertEqual((seen["today_milli_paise"], seen["total_milli_paise"], seen["complete"]), (5_000_000, 9_000_000, False))
+
     def test_nobody_claims_a_device_they_do_not_hold(self):
         phone, thief = self.phone(), Phone()
         self.refused(self.asha.post("/v1/me/devices", json=thief.link(self.asha_id, device_id=phone.id)), "DEVICE_NOT_PROVEN")
@@ -112,11 +120,14 @@ class MyDevices(unittest.TestCase):
 
     def test_linking_twice_is_one_device_and_a_sold_phone_moves(self):
         phone = self.phone()
-        for _ in range(2):
-            self.asha.post("/v1/me/devices", json=phone.link(self.asha_id))
+        first = self.asha.post("/v1/me/devices", json=phone.link(self.asha_id)).json()
+        again = self.asha.post("/v1/me/devices", json=phone.link(self.asha_id)).json()
+        self.assertEqual(first["linked_at"], again["linked_at"])
         self.assertEqual(len(self.asha.get("/v1/me/devices").json()["devices"]), 1)
         ravi, ravi_id = self.person("ravi@example.com")
-        self.assertEqual(ravi.post("/v1/me/devices", json=phone.link(ravi_id)).status_code, 201)
+        moved = ravi.post("/v1/me/devices", json=phone.link(ravi_id))
+        self.assertEqual(moved.status_code, 201)
+        self.assertGreater(moved.json()["linked_at"], first["linked_at"])
         self.assertEqual((len(ravi.get("/v1/me/devices").json()["devices"]), self.asha.get("/v1/me/devices").json()["devices"]), (1, []))
 
     def test_only_the_owner_removes_a_device(self):

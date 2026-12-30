@@ -203,13 +203,15 @@ def start_login(session: Session, email: str, now: datetime | None = None, purpo
     return token
 
 
-def add_code(session: Session, token: str) -> str:
+def new_code() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def add_code(session: Session, token: str, code: str) -> None:
     """Six digits that work instead of this token's link, for the app: there, typing them is easier than bringing a link over."""
     row = session.scalar(select(LoginToken).where(LoginToken.token_hash == _hash(token)))
-    code = f"{secrets.randbelow(1_000_000):06d}"
     row.code_hash = _hash(f"{row.id}:{code}")
     session.commit()
-    return code
 
 
 def finish_login_with_code(session: Session, email: str, code: str, now: datetime | None = None) -> tuple[User, str]:

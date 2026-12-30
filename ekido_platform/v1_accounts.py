@@ -246,9 +246,10 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
         if not emails_allowed(request):
             raise AccountError("RATE_LIMITED", "Too many sign-in emails from here. Wait ten minutes.", 429, {"retry_after": 600})
         token = accounts.start_login(session, body.email)
-        code = accounts.add_code(session, token)
+        code = accounts.new_code()
         session.close()
         sender.send_login_link(accounts.normalise_email(body.email), f"{site_url.rstrip('/')}/login/verify?token={token}", code)
+        accounts.add_code(session, token, code)  # Only a sent code replaces the last one.
         # Same answer whether or not an account exists, so the endpoint can't be used to probe for users.
         return {"sent": True}
 

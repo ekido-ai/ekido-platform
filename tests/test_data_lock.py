@@ -101,7 +101,7 @@ class LockedReview(test_distill.Base):
             self.assertNotIn(value, response.text + str(logs.output))
 
     def test_review_regenerate_approve_and_erase(self):
-        _, did, _ = self.in_review()
+        order_id, did, quote = self.in_review()
         client = self.client("asha@example.com")
         row = self.row(did)
         self.assertNotIn(b"generated ticket", row.generated)
@@ -115,6 +115,9 @@ class LockedReview(test_distill.Base):
             combined = session.get(Dataset, self.row(did).training_dataset_id)
             self.assertNotIn(b"generated ticket", combined.content)
             self.assertIn(b"generated ticket", data_lock.read_dataset(combined, self.wrapper))
+        self.assertEqual(client.delete("/v1/me").status_code, 409)
+        with Session(self.engine) as session:
+            self.app.state.payment_rail.settle(session, order_id, {"provider": quote["provider_budget_paise"]})
         self.assertEqual(client.delete("/v1/me").status_code, 202)
         with Session(self.engine) as session:
             for model in (Dataset, Distillation, Quote):

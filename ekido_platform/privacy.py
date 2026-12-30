@@ -33,6 +33,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .accounts import AccountError, ApiKey, Consent, InferenceUsage, JobOwner, LoginToken, Org, OrgMember, UserEmail, WebSession
 from .models import Base, Timestamped, User, new_id, utcnow
+from .payments import HELD, PaymentOrder
 from .v1_my_devices import UserDevice
 
 PURPOSES = ("account", "training-data-processing", "marketing-email")
@@ -229,6 +230,10 @@ def request_deletion(session: Session, user_id: str, org_erasers: list[OrgEraser
             other_owners = session.scalar(select(func.count()).select_from(OrgMember).where(OrgMember.org_id == member.org_id, OrgMember.role == "owner", OrgMember.user_id != user_id))
             if other_owners == 0:
                 raise AccountError("OWNER_OF_SHARED_TEAM", "You are the only owner of a team that has other people. Make someone else an owner, or remove them, first.", 409)
+    if erase_orgs:
+        held = select(PaymentOrder.quote).where(PaymentOrder.org_id.in_(erase_orgs), PaymentOrder.status == HELD)
+        if any(quote.get("distill") for quote in session.scalars(held)):
+            raise AccountError("JOB_RUNNING", "Your team has a paid order for more examples. Finish it or wait for its refund, then ask again. Nothing was deleted.", 409)
     if erase_orgs and job_checks:
         job_ids = list(session.scalars(select(JobOwner.job_id).where(JobOwner.org_id.in_(erase_orgs)).order_by(JobOwner.job_id)))
         for check in job_checks:

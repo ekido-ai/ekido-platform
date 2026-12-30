@@ -1,12 +1,15 @@
 """The lock on the admin area, tried the way someone who wants to get in would try it."""
 import json
 import re
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from datetime import timedelta
 from unittest import mock
 
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from ekido_platform import admin_lock, v1_admin
@@ -90,6 +93,41 @@ class TheDoor(Base):
         late = self.setup_code()
         with self.later(minutes=16):
             self.refused(self.admin.post("/setup/options", {"setup_code": late}), "SETUP_CODE_WRONG")
+
+    def test_four_mistakes_still_allow_setup(self):
+        code = self.setup_code()
+        for _ in range(4):
+            self.refused(self.admin.post("/setup/options", {"setup_code": "wrong"}), "SETUP_CODE_WRONG")
+        asked = self.admin.post("/setup/options", {"setup_code": code}).json()
+        answer = self.admin.post("/setup", {"challenge_id": asked["challenge_id"], "credential": self.admin.passkey.create(asked["options"]), "setup_code": code})
+        self.assertEqual(answer.status_code, 200)
+
+    def test_parallel_guesses_share_five_tries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            engine = create_engine(f"sqlite:///{folder}/setup.db")
+            admin_lock.AdminSetupCode.__table__.create(engine)
+            with Session(engine) as session:
+                code = admin_lock.make_setup_code(session, OWNER)
+            ready = threading.Barrier(2)
+
+            def guess():
+                with Session(engine) as session:
+                    ready.wait(timeout=5)
+                    for _ in range(5):
+                        with self.assertRaises(admin_lock.AccountError):
+                            admin_lock.check_setup_code(session, OWNER, "wrong")
+
+            try:
+                with mock.patch.object(admin_lock.secrets, "compare_digest", wraps=admin_lock.secrets.compare_digest) as compare:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        futures = [pool.submit(guess) for _ in range(2)]
+                        for future in futures:
+                            future.result()
+                    self.assertEqual(compare.call_count, 5)
+                with Session(engine) as session, self.assertRaises(admin_lock.AccountError):
+                    admin_lock.check_setup_code(session, OWNER, code)
+            finally:
+                engine.dispose()
 
     def test_guessing_a_setup_code_stops_it(self):
         code = self.setup_code()
