@@ -6,7 +6,7 @@ COPY image-constraints.txt .
 RUN python -m venv /venv \
     && /venv/bin/pip install --no-cache-dir --no-compile -c image-constraints.txt \
         /core/packages/ekido_core \
-        fastapi uvicorn websockets sqlalchemy alembic psycopg psycopg-binary pydantic-settings boto3 fpdf2 httpx redis \
+        fastapi uvicorn websockets sqlalchemy alembic psycopg psycopg-binary pydantic-settings boto3 fpdf2 httpx redis webauthn \
     && /venv/bin/pip check
 
 FROM python:3.12-slim-bookworm

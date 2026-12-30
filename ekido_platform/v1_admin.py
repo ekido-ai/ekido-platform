@@ -1,8 +1,8 @@
 """The owner's admin area (ticket C26): teams, jobs, payments and provider identities, plus cancel, with every change
 written to an audit log.
 
-Only a signed-in person whose email is in ADMIN_EMAILS gets in; everyone else, API keys included, gets 404, so the
-routes don't announce themselves. Jobs, providers and settlements live in the Coordinator: this service reads them
+Only a signed-in person whose email is in ADMIN_EMAILS gets in, and only after using their passkey; a change needs the passkey
+again, for that exact change (admin_lock.py). Everyone else, API keys included, gets 404, so the routes don't announce themselves. Jobs, providers and settlements live in the Coordinator: this service reads them
 server-side (same host, or with COORDINATOR_TOKEN), so the operator token never reaches a browser. Provider identities
 are visible only through these routes.
 """
@@ -14,19 +14,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import JSON, DateTime, String, func, select
+from sqlalchemy import JSON, DateTime, String, func, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from . import accounts
-from .accounts import AccountError, ApiKey, Org, OrgMember, Principal, UserEmail
+from .accounts import AccountError, ApiKey, Org, OrgMember, UserEmail, WebSession, _aware
+from .admin_lock import Visitor
 from .models import Base, utcnow
 from .request_id import forward_request_id
+from .switches import SWITCHES, PausedPart
+from .v1_admin_lock import Guard, write_action
 
 # (status, parsed JSON body); raises OSError when the Coordinator can't be reached.
 CoordinatorCall = Callable[[str, str], tuple[int, Any]]
@@ -35,6 +38,11 @@ CoordinatorCall = Callable[[str, str], tuple[int, Any]]
 class AssistantSwitch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool
+
+
+class Pause(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    paused: bool
 
 
 class AdminAction(Base):
@@ -80,24 +88,15 @@ def coordinator_client(base_url: str, token: str, timeout: float = 10.0) -> Coor
     return call
 
 
-def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[str], coordinator: CoordinatorCall,
-                       payment_rail: Callable[[], Any] = lambda: None) -> APIRouter:
+def build_admin_router(engine: Engine, guard: Guard, coordinator: CoordinatorCall, payment_rail: Callable[[], Any] = lambda: None, *,
+                       devices: Callable, stop_run: Callable, forget_callers: Callable[[], None]) -> APIRouter:
     """`payment_rail` returns the Razorpay rail (or None when payments aren't configured); it's read per request."""
     router = APIRouter(prefix="/v1/admin")
-    allowed = {accounts.normalise_email(e) for e in admin_emails if e.strip()}
+    admin, change = guard.inside, guard.confirmed  # `change` for every route that changes something; a test checks that none is missed
 
     def db():
         with Session(engine) as session:
             yield session
-
-    def admin(who: Principal = Depends(principal), session: Session = Depends(db)) -> tuple[str, str]:
-        email = None
-        if who.via == "session" and who.user_id:
-            email = session.scalar(select(UserEmail.email).where(UserEmail.user_id == who.user_id))
-        if not allowed or email is None or accounts.normalise_email(email) not in allowed:
-            raise AccountError("NOT_FOUND", "Not found.", 404)
-        session.close()
-        return who.user_id, email
 
     def read(path: str) -> Any:
         try:
@@ -110,44 +109,41 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
             raise AccountError("COORDINATOR_ERROR", f"The Coordinator refused ({status}).", 502)
         return body
 
-    def log(session: Session, who: tuple[str, str], action: str, target: str, outcome: str, detail: dict) -> None:
-        session.add(AdminAction(id=str(uuid.uuid4()), at=utcnow(), user_id=who[0], email=who[1], action=action,
-                                target=target, outcome=outcome, detail=detail))
-        session.commit()
+    log = write_action
 
     @router.get("/orgs")
-    def orgs(who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+    def orgs(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
         members = dict(session.execute(select(OrgMember.org_id, func.count()).group_by(OrgMember.org_id)).all())
         keys = dict(session.execute(select(ApiKey.org_id, func.count()).where(ApiKey.revoked_at.is_(None)).group_by(ApiKey.org_id)).all())
-        return [{"org_id": o.id, "name": o.name, "members": members.get(o.id, 0), "active_keys": keys.get(o.id, 0),
+        return [{"org_id": o.id, "name": o.name, "members": members.get(o.id, 0), "active_keys": keys.get(o.id, 0), "paused": o.paused_at is not None,
                  "created_at": o.created_at.isoformat() if o.created_at else None}
                 for o in session.scalars(select(Org).order_by(Org.created_at.desc()))]
 
     @router.get("/orgs/{org_id}")
-    def org(org_id: str, who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> dict[str, Any]:
+    def org(org_id: str, who: Visitor = Depends(admin), session: Session = Depends(db)) -> dict[str, Any]:
         if session.get(Org, org_id) is None:
             raise AccountError("NOT_FOUND", "Not found.", 404)
-        return {**accounts.org_view(session, org_id), "api_keys": accounts.list_api_keys(session, org_id)}
+        return {**accounts.org_view(session, org_id), "paused": session.get(Org, org_id).paused_at is not None, "api_keys": accounts.list_api_keys(session, org_id)}
 
     @router.get("/jobs")
-    def jobs(who: tuple[str, str] = Depends(admin)) -> Any:
+    def jobs(who: Visitor = Depends(admin)) -> Any:
         return read("/jobs?limit=100")
 
     @router.get("/jobs/{job_id}")
-    def job(job_id: str, who: tuple[str, str] = Depends(admin)) -> Any:
+    def job(job_id: str, who: Visitor = Depends(admin)) -> Any:
         quoted = urllib.parse.quote(job_id, safe="")
         return {"job": read(f"/jobs/{quoted}"), "checkpoints": read(f"/jobs/{quoted}/checkpoints")}
 
     @router.get("/providers")
-    def providers(who: tuple[str, str] = Depends(admin)) -> Any:
+    def providers(who: Visitor = Depends(admin)) -> Any:
         return read("/providers")
 
     @router.get("/payments")
-    def payments(who: tuple[str, str] = Depends(admin)) -> Any:
+    def payments(who: Visitor = Depends(admin)) -> Any:
         return read("/settlements")
 
     @router.post("/jobs/{job_id}/cancel")
-    def cancel(job_id: str, who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> Any:
+    def cancel(job_id: str, who: Visitor = Depends(change), session: Session = Depends(db)) -> Any:
         quoted = urllib.parse.quote(job_id, safe="")
         try:
             status, body = coordinator("POST", f"/jobs/{quoted}/cancel")
@@ -164,7 +160,7 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
         return body
 
     @router.get("/orders")
-    def orders(who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+    def orders(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
         """Paid and unpaid orders, newest first, with the team's name."""
         from .payments import PaymentOrder
 
@@ -175,7 +171,7 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
                  "status": o.status, "job_id": o.job_id, "created_at": o.created_at.isoformat() if o.created_at else None} for o in rows]
 
     @router.post("/orders/{order_id}/refund")
-    def refund(order_id: str, who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> dict[str, Any]:
+    def refund(order_id: str, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
         """Refund a paid order in full (test mode: the rail refuses live keys). Only an order still held can be refunded;
         every attempt, refused or not, is written to the audit log."""
         from .payments import PaymentError, PaymentOrder
@@ -203,7 +199,7 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
         return {"order_id": order.id, "status": order.status, "amount_paise": order.amount_paise}
 
     @router.get("/assistant/teams")
-    def assistant_teams(who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+    def assistant_teams(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
         """Every team and whether the assistant is switched on for it (off by default)."""
         from .v1_assistant import AssistantTeam
 
@@ -212,7 +208,7 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
         return [{"org_id": o.id, "team": o.name, "enabled": bool(o.enabled)} for o in rows]
 
     @router.put("/assistant/teams/{org_id}")
-    def assistant_switch(org_id: str, body: AssistantSwitch, who: tuple[str, str] = Depends(admin),
+    def assistant_switch(org_id: str, body: AssistantSwitch, who: Visitor = Depends(change),
                          session: Session = Depends(db)) -> dict[str, Any]:
         """Switch the assistant on or off for one team. Every change is written to the audit log."""
         from .v1_assistant import AssistantTeam
@@ -230,15 +226,148 @@ def build_admin_router(engine: Engine, principal: Callable, admin_emails: list[s
         return {"org_id": org_id, "enabled": body.enabled}
 
     @router.get("/assistant/unsupported")
-    def assistant_unsupported(who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+    def assistant_unsupported(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
         """What people asked for that Ekido cannot train yet: the day and the kind of request and a count, never the text."""
         from .v1_assistant import AssistantUnsupported
 
         rows = session.scalars(select(AssistantUnsupported).order_by(AssistantUnsupported.day.desc(), AssistantUnsupported.kind).limit(200))
         return [{"day": r.day.isoformat(), "kind": r.kind, "count": r.count} for r in rows]
 
+    def ask_devices(method: str, path: str, body: dict | None = None) -> Any:
+        try:
+            status, reply = devices(method, path, body)
+        except OSError:
+            raise AccountError("DEVICES_UNAVAILABLE", "The phone service didn't answer.", 503) from None
+        if status >= 400:
+            raise AccountError("DEVICES_UNAVAILABLE", f"The phone service refused ({status}).", 502)
+        return reply
+
+    @router.get("/overview")
+    def overview(who: Visitor = Depends(admin), session: Session = Depends(db)) -> dict[str, Any]:
+        """The numbers on the first screen, all from this service's own tables."""
+        from .payments import PaymentOrder
+        from .v1_bulk_runs import ACTIVE, BulkRun
+
+        orders = {status: (count, int(paise or 0)) for status, count, paise in session.execute(
+            select(PaymentOrder.status, func.count(), func.sum(PaymentOrder.amount_paise)).group_by(PaymentOrder.status))}
+        refused = session.scalar(select(func.count()).select_from(AdminAction).where(AdminAction.outcome == "refused", AdminAction.at > utcnow() - timedelta(days=1)))
+        return {"people": session.scalar(select(func.count()).select_from(UserEmail)), "teams": session.scalar(select(func.count()).select_from(Org)),
+                "teams_paused": session.scalar(select(func.count()).select_from(Org).where(Org.paused_at.is_not(None))),
+                "orders": {status: {"count": count, "amount_paise": paise} for status, (count, paise) in orders.items()},
+                "bulk_runs_active": session.scalar(select(func.count()).select_from(BulkRun).where(BulkRun.status.in_(ACTIVE))),
+                "paused": sorted(session.scalars(select(PausedPart.name))), "refused_today": refused}
+
+    @router.put("/orgs/{org_id}/pause")
+    def pause_team(org_id: str, body: Pause, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        """A paused team's API keys stop and it can start nothing new. What it already paid for still finishes."""
+        org = session.get(Org, org_id)
+        if org is None:
+            raise AccountError("NOT_FOUND", "No such team.", 404)
+        before, org.paused_at = org.paused_at is not None, (org.paused_at or utcnow()) if body.paused else None
+        session.commit()
+        forget_callers()
+        log(session, who, "team.pause", org_id, "done", {"from": before, "to": body.paused})
+        return {"org_id": org_id, "paused": body.paused}
+
+    @router.delete("/orgs/{org_id}/api-keys/{key_id}")
+    def revoke_key(org_id: str, key_id: str, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        key = session.get(ApiKey, key_id)
+        if key is None or key.org_id != org_id:
+            raise AccountError("NOT_FOUND", "No such key.", 404)
+        key.revoked_at = key.revoked_at or utcnow()
+        session.commit()
+        forget_callers()
+        log(session, who, "key.revoke", key_id, "done", {"team": org_id})
+        return {"key_id": key_id, "revoked": True}
+
+    @router.get("/people")
+    def people(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+        now = utcnow()
+        live = {user: (count, last) for user, count, last in session.execute(
+            select(WebSession.user_id, func.count(), func.max(WebSession.created_at)).where(WebSession.revoked_at.is_(None), WebSession.expires_at > now).group_by(WebSession.user_id))}
+        teams: dict[str, list[str]] = {}
+        for user, name in session.execute(select(OrgMember.user_id, Org.name).join(Org, Org.id == OrgMember.org_id).order_by(Org.created_at)):
+            teams.setdefault(user, []).append(name)
+        rows = session.scalars(select(UserEmail).order_by(UserEmail.created_at.desc()).limit(500))
+        return [{"user_id": r.user_id, "email": r.email, "teams": teams.get(r.user_id, []), "sessions": live.get(r.user_id, (0, None))[0],
+                 "last_sign_in": _aware(live[r.user_id][1]).isoformat() if r.user_id in live else None,
+                 "joined_at": _aware(r.created_at).isoformat() if r.created_at else None} for r in rows]
+
+    @router.post("/people/{user_id}/sign-out")
+    def sign_out(user_id: str, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        """Ends every web session of one person, on every device. They can sign in again with their email."""
+        if session.scalar(select(UserEmail.id).where(UserEmail.user_id == user_id)) is None:
+            raise AccountError("NOT_FOUND", "No such person.", 404)
+        ended = session.execute(update(WebSession).where(WebSession.user_id == user_id, WebSession.revoked_at.is_(None)).values(revoked_at=utcnow())).rowcount
+        session.commit()
+        forget_callers()
+        log(session, who, "person.sign_out", user_id, "done", {"sessions": ended})
+        return {"user_id": user_id, "sessions_ended": ended}
+
+    @router.get("/switches")
+    def switches(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+        since = {p.name: _aware(p.since).isoformat() for p in session.scalars(select(PausedPart))}
+        return [{"name": name, "paused": name in since, "since": since.get(name)} for name in SWITCHES]
+
+    @router.put("/switches/{name}")
+    def switch(name: str, body: Pause, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        if name not in SWITCHES:
+            raise AccountError("NOT_FOUND", "No such switch.", 404)
+        row = session.get(PausedPart, name)
+        before = row is not None
+        if body.paused and row is None:
+            session.add(PausedPart(name=name))
+        elif not body.paused and row is not None:
+            session.delete(row)
+        session.commit()
+        log(session, who, "switch", name, "done", {"paused": {"from": before, "to": body.paused}})
+        return {"name": name, "paused": body.paused}
+
+    @router.get("/phones")
+    def phones(who: Visitor = Depends(admin)) -> list[dict[str, Any]]:
+        return ask_devices("GET", "/internal/devices")["devices"]
+
+    @router.post("/phones/invites")
+    def invite_phone(who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        """A code that lets one phone join. It is shown once and never written to the log."""
+        made = ask_devices("POST", "/internal/invites")
+        log(session, who, "phone.invite", "", "done", {"expires_in_hours": made["expires_in_hours"]})
+        return {"invite": made["invite"], "expires_in_hours": made["expires_in_hours"]}
+
+    @router.post("/phones/{device_id}/block")
+    def block_phone(device_id: uuid.UUID, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        """For good: a blocked phone needs a new invite. What it held goes to other phones; what was accepted stays paid."""
+        ask_devices("POST", f"/internal/devices/{device_id}/block")
+        log(session, who, "phone.block", str(device_id), "done", {})
+        return {"device_id": str(device_id), "blocked": True}
+
+    @router.get("/bulk-runs")
+    def bulk_runs(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+        from .v1_bulk_runs import BulkRun
+
+        rows = session.execute(select(BulkRun.id, BulkRun.org_id, BulkRun.status, BulkRun.rows_total, BulkRun.rows_done, BulkRun.price_paise, BulkRun.gst_paise,
+                                      BulkRun.created_at, BulkRun.proof_sent_at, Org.name).outerjoin(Org, Org.id == BulkRun.org_id)
+                               .order_by(BulkRun.created_at.desc()).limit(200))
+        return [{"run_id": r.id, "org_id": r.org_id, "team": r.name, "status": r.status, "rows_total": r.rows_total, "rows_done": r.rows_done,
+                 "amount_paise": r.price_paise + r.gst_paise, "has_proof": r.proof_sent_at is not None, "created_at": _aware(r.created_at).isoformat()} for r in rows]
+
+    @router.post("/bulk-runs/{run_id}/stop")
+    def stop_bulk_run(run_id: str, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        from .v1_bulk_runs import BulkRun
+
+        run = session.get(BulkRun, run_id)
+        if run is None:
+            raise AccountError("NOT_FOUND", "No such run.", 404)
+        try:
+            stop_run(session, run)
+        except AccountError as exc:
+            log(session, who, "bulk_run.stop", run_id, "refused" if exc.status < 500 else "unreachable", {"code": exc.code})
+            raise
+        log(session, who, "bulk_run.stop", run_id, "done", {"rows_done": run.rows_done})
+        return {"run_id": run_id, "status": run.status}
+
     @router.get("/audit")
-    def audit(who: tuple[str, str] = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
+    def audit(who: Visitor = Depends(admin), session: Session = Depends(db)) -> list[dict[str, Any]]:
         rows = session.scalars(select(AdminAction).order_by(AdminAction.at.desc()).limit(200))
         return [{"id": r.id, "at": r.at.isoformat(), "email": r.email, "action": r.action, "target": r.target,
                  "outcome": r.outcome, "detail": r.detail} for r in rows]

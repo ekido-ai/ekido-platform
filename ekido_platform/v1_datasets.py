@@ -39,6 +39,7 @@ from ekido_core.recipes import RECIPES, eval_set_hash, eval_version_document, qu
 from . import accounts, data_lock
 from .accounts import AccountError, Principal
 from .models import Base, Timestamped, utcnow
+from .switches import refuse_if_paused, refuse_paused_team
 from .trusted_proxies import Networks, proxy_client
 
 MAX_TRAIN_ROWS, MIN_TEST_ROWS, MAX_TEST_ROWS = 20_000, 20, 5_000
@@ -321,6 +322,7 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
     @router.post("/orgs/{org_id}/quotes", status_code=201, tags=["billing"])
     def new_quote(org_id: str, body: NewQuote, who: Principal = Depends(principal), session: Session = Depends(db)) -> dict[str, Any]:
         accounts.require_role(session, who, org_id, "owner", "admin", "member")
+        refuse_paused_team(session, org_id)
         dataset = session.get(Dataset, body.dataset_id)
         if dataset is None or dataset.org_id != org_id:
             raise AccountError("NOT_FOUND", "No such dataset.", 404)
@@ -353,6 +355,8 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
         if row is None:
             raise AccountError("NOT_FOUND", "No such quote.", 404)
         accounts.require_role(session, who, row.org_id, "owner", "admin")  # another team's quote looks missing
+        refuse_paused_team(session, row.org_id)
+        refuse_if_paused(session, "orders")
         try:
             verify_quote(row.quote)
         except QuoteError as exc:

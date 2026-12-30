@@ -79,6 +79,8 @@ class Settings(BaseSettings):
     assistant_refusal_limit: int = Field(default=5, ge=1, le=100_000)  # refusals per person per hour before the assistant pauses
     # Emails allowed into the owner's admin area (ticket C26). Empty keeps it closed to everyone.
     admin_emails: list[str] = []
+    # Sign-in emails one visitor (address) can ask for in ten minutes, whatever addresses they go to.
+    sign_in_emails_per_visitor: int = Field(default=20, ge=1, le=100_000)
     # Razorpay, test mode only (ticket C7). The key id is public; the secret and the webhook secret come from the environment
     # (AWS SSM on the servers) and are never in the repo. With any of the three empty, the webhook answers 503.
     razorpay_key_id: str = ""
@@ -119,6 +121,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     engine = engine or create_engine_for(settings.database_url, settings)
     # SQLite (tests): create the tables. Postgres: the schema belongs to the migrations in apps/platform/alembic,
     # which the service unit runs before it starts.
+    from . import admin_lock, switches  # noqa: F401  (tables, as below)
     from . import payments, plans, privacy, v1_admin, v1_assistant, v1_bulk_runs, v1_datasets, v1_distill, v1_invoices  # noqa: F401  (register their tables before create_all)
 
     if engine.dialect.name == "sqlite":
@@ -138,7 +141,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
     from .cache import Cache
 
     cache = app.state.cache = Cache.from_url(settings.valkey_url)
-    router, principal = build_router(engine, sender=sender, site_url=settings.site_url, allowed_origins=settings.cors_origins, cookie_secure=settings.session_cookie_secure, cache=cache)
+    from .v1_assistant import SharedRateLimit
+    from .v1_datasets import client_address
+
+    email_limiter = SharedRateLimit(cache, settings.sign_in_emails_per_visitor, 600)
+    router, principal = build_router(engine, sender=sender, site_url=settings.site_url, allowed_origins=settings.cors_origins, cookie_secure=settings.session_cookie_secure, cache=cache,
+                                     emails_allowed=lambda request: email_limiter.allow("email:" + client_address(request, proxies)))
     app.include_router(router)
     app.state.principal = principal
 
@@ -148,11 +156,18 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
                                                   settings.inference_allowed_engine_hosts))
     from .v1_savings import build_savings_router
     app.include_router(build_savings_router(engine, principal, settings.savings_evidence_root))
-    app.include_router(v1_admin.build_admin_router(engine, principal, settings.admin_emails,
-                                                   v1_admin.coordinator_client(settings.coordinator_url, settings.coordinator_token),
-                                                   payment_rail=lambda: getattr(app.state, "payment_rail", None)))
+    from .v1_accounts import COOKIE
+    from .v1_admin_lock import build_admin_lock
 
-    from .v1_assistant import SharedRateLimit, SharedRefusalBreaker, build_assistant_router
+    lock_router, guard = build_admin_lock(engine, principal, settings.admin_emails, settings.site_url, sender.send_notice, COOKIE)
+    app.include_router(lock_router)
+    app.include_router(v1_admin.build_admin_router(engine, guard,
+                                                   v1_admin.coordinator_client(settings.coordinator_url, settings.coordinator_token),
+                                                   payment_rail=lambda: getattr(app.state, "payment_rail", None),
+                                                   devices=lambda *a: app.state.devices_call(*a),
+                                                   stop_run=lambda *a: app.state.stop_bulk_run(*a), forget_callers=cache.forget_callers))
+
+    from .v1_assistant import SharedRefusalBreaker, build_assistant_router
     app.include_router(build_assistant_router(engine, principal, settings.assistant_engine_url,
         settings.assistant_state_secret, guard_url=settings.assistant_guard_url, transport=assistant_transport,
         open_to_all=settings.assistant_open_to_all,
@@ -208,8 +223,10 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
                                              razorpay_key_id=lambda: settings.razorpay_key_id if getattr(app.state, "payment_rail", None) else ""))
 
     app.state.devices_call = v1_bulk_runs.devices_client(settings.devices_url, settings.devices_token)  # tests replace this
-    app.include_router(v1_bulk_runs.build_bulk_router(engine, principal, lambda *a: app.state.devices_call(*a), v1_bulk_runs.SampleModel(
-        sha256=settings.bulk_model_sha256, bytes=settings.bulk_model_bytes, url=settings.bulk_model_url), lambda *a: app.state.coordinator_post(*a)))
+    bulk_router = v1_bulk_runs.build_bulk_router(engine, principal, lambda *a: app.state.devices_call(*a), v1_bulk_runs.SampleModel(
+        sha256=settings.bulk_model_sha256, bytes=settings.bulk_model_bytes, url=settings.bulk_model_url), lambda *a: app.state.coordinator_post(*a))
+    app.state.stop_bulk_run = bulk_router.stop_run
+    app.include_router(bulk_router)
 
     app.include_router(build_invoices_router(engine, principal, seller=Party(settings.seller_name, (), settings.seller_gstin or None), test_mode=settings.invoice_test_mode))
 
