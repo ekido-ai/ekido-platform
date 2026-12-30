@@ -415,6 +415,8 @@ def build_customer_jobs_router(engine: Engine, principal: Callable, coordinator:
             with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=120) as response:
                 return model_response(response, f"ekido-model-{job_id[:8]}.zip", MAX_MODEL_BYTES)
         except urllib.error.HTTPError as error:
+            if error.code == 410:
+                raise AccountError("DATA_ERASED", "This job's data was deleted, so its model can no longer be downloaded.", 410) from None
             raise AccountError("NOT_READY" if error.code == 404 else "UNAVAILABLE", "The model file isn't available right now.", 409 if error.code == 404 else 502) from None
         except OSError:
             raise AccountError("UNAVAILABLE", "The model file isn't reachable right now. Try again in a minute.", 503) from None

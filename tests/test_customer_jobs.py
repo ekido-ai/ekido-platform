@@ -1,4 +1,5 @@
 """Ticket C12: a customer sees their own job's progress and result, and never which devices trained it."""
+import io
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 from fastapi.testclient import TestClient
 from sqlalchemy import event
@@ -166,6 +168,16 @@ class CustomerJobs(unittest.TestCase):
         request = opener.call_args.args[0]
         self.assertEqual(request.get_header("X-request-id"), "download-123")
         self.assertNotIn("X-request-id", request.headers)  # urllib copies these headers on redirects
+
+    def test_download_maps_coordinator_http_errors_cleanly(self):
+        self.state, self.events = "SETTLED", timeline("PASS")
+        for upstream, expected_status, expected_code in ((410, 410, "DATA_ERASED"), (404, 409, "NOT_READY"), (500, 502, "UNAVAILABLE")):
+            with self.subTest(upstream=upstream):
+                err = urllib.error.HTTPError(f"http://coordinator/jobs/{JOB}/model", upstream, "err", {}, io.BytesIO())
+                with patch("urllib.request.build_opener") as build:
+                    build.return_value.open.side_effect = err
+                    response = self.client.get(f"/v1/models/{JOB}/download")
+                self.assertEqual((response.status_code, response.json()["error"]), (expected_status, expected_code))
 
     def test_a_refunded_job_says_so_and_has_no_model(self):
         self.state, self.events = "REFUNDED", timeline("FAIL")
