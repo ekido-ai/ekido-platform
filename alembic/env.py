@@ -5,7 +5,7 @@ import os
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from ekido_platform import accounts, payments, plans, privacy, v1_admin, v1_assistant, v1_bulk_runs, v1_datasets, v1_distill, v1_invoices  # noqa: F401  (register every table for migrations)
+from ekido_platform import accounts, payments, plans, privacy, v1_admin, v1_assistant, v1_bulk_runs, v1_datasets, v1_distill, v1_invoices, v1_my_devices  # noqa: F401  (register every table for migrations)
 
 config = context.config
 url = os.environ.get("DATABASE_URL")
