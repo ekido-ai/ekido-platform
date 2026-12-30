@@ -237,15 +237,39 @@ class Starting(Base):
         self.assertEqual(self.start(paid, org=other, email="ravi@example.com").status_code, 404)  # his team, her order
         self.assertEqual(self.coordinator.calls, [])
 
-    def test_a_coordinator_that_is_down_leaves_nothing_behind_and_the_order_can_try_again(self):
+    def test_lost_reply_reuses_the_same_generation(self):
         order_id, _ = self.paid_order()
-        self.coordinator.down = True
+        requests = []
+
+        def lost_reply(method, path, body):
+            requests.append(body)
+            with Session(self.engine) as s:
+                self.assertIsNotNone(s.get(Distillation, body["distillation_id"]))
+            if len(requests) == 1:
+                raise TimeoutError()
+            return 200, {"job_id": "original"}
+
+        self.app.state.coordinator_post = lost_reply
         self.assertEqual(self.start(order_id).status_code, 503)
-        with Session(self.engine) as s:
-            self.assertEqual(s.scalars(select(Distillation)).all(), [])
         self.assertEqual((self.order_status(order_id), self.razorpay.refunds), ("HELD", []))
-        self.coordinator.down = False
-        self.assertEqual(self.start(order_id).status_code, 201)
+        retry = self.start(order_id)
+        self.assertEqual(retry.status_code, 201)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(self.row(retry.json()["distillation_id"]).generation_job_id, "original")
+
+    def test_stale_generation_reports_change_nothing(self):
+        order_id, did, _ = self.in_review()
+        old = self.row(did).generation_job_id
+        client = self.client("asha@example.com")
+        self.assertEqual(client.post(self.url(did, "/regenerate")).status_code, 200)
+        url = f"/internal/distillations/{did}/"
+        body = {"rows_jsonl": jsonl(generated(3)), "passed": True}
+        for route, data in [("generated", body), ("failed", {})]:
+            answer = client.post(url + route, headers=H, json={**data, "generation_job_id": old})
+            self.assertEqual((answer.status_code, answer.json()["error"]), (409, "STALE_GENERATION"))
+            self.assertEqual((self.row(did).state, self.order_status(order_id)), ("GENERATING", "HELD"))
+        body["generation_job_id"] = self.row(did).generation_job_id
+        self.assertEqual(client.post(url + "generated", headers=H, json=body).status_code, 200)
 
     def test_a_final_no_from_the_coordinator_gives_the_money_back_at_once(self):
         order_id, quote = self.paid_order()
@@ -858,8 +882,19 @@ class Rejecting(Base):
 
 
 class DeleteMyData(Base):
+    def test_paid_examples_block_deletion_before_start_and_in_review(self):
+        order_id, _ = self.paid_order()
+        client = self.client("asha@example.com")
+        self.assertEqual(client.delete("/v1/me").status_code, 409)
+        did = self.start(order_id).json()["distillation_id"]
+        self.report(did)
+        answer = client.delete("/v1/me")
+        self.assertEqual((answer.status_code, answer.json()["error"]), (409, "JOB_RUNNING"))
+        self.assertEqual(self.row(did).state, "REVIEW")
+
     def test_deleting_the_account_erases_the_datasets_quotes_and_generated_rows_of_the_team(self):
         order_id, did, _ = self.in_review()
+        self.client("asha@example.com").post(self.url(did, "/reject"))
         self.assertEqual(self.client("asha@example.com").delete("/v1/me").status_code, 202)
         with Session(self.engine) as s:
             self.assertEqual((len(s.scalars(select(Distillation)).all()), len(s.scalars(select(Dataset)).all()), len(s.scalars(select(Quote)).all())), (0, 0, 0))

@@ -378,7 +378,7 @@ class RazorpayRail:
     # -- 4. the quality check is done
     def settle(self, session: Session, order_id: str, payouts: dict[str, int]) -> PaymentOrder:
         """The job passed. `payouts` maps each payee to whole paise; together they must equal the provider budget."""
-        order = self._get(session, order_id)
+        order = self._locked_order(session, order_id)
         budget, fee, gst = order.quote["provider_budget_paise"], order.quote["ekido_fee_paise"], order.quote["gst_paise"]
         if order.status == SETTLED:
             if provider_earnings(session, order.id) == dict(payouts):
@@ -400,11 +400,7 @@ class RazorpayRail:
 
     def refund(self, session: Session, order_id: str, reason: str = "quality check failed") -> PaymentOrder:
         """Return the full amount for a late payment or a failed or cancelled job. Safe to call again."""
-        # SQLite ignores FOR UPDATE. Take its write lock before checking an interrupted refund.
-        if session.get_bind().dialect.name == "sqlite":
-            session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id).values(status=PaymentOrder.status)
-                            .execution_options(synchronize_session=False))
-        order = self._get(session, order_id, lock=True)
+        order = self._locked_order(session, order_id)
         if order.status == REFUNDED:
             return order
         if not order.gateway_payment_id or (order.status != HELD and not expired_capture(session, order)):
@@ -472,8 +468,12 @@ class RazorpayRail:
         return report
 
     # -- helpers
-    def _get(self, session: Session, order_id: str, *, lock: bool = False) -> PaymentOrder:
-        order = session.get(PaymentOrder, order_id, with_for_update=lock, populate_existing=lock)
+    def _locked_order(self, session: Session, order_id: str) -> PaymentOrder:
+        # SQLite ignores FOR UPDATE. Take its write lock before reading the order.
+        if session.get_bind().dialect.name == "sqlite":
+            session.execute(update(PaymentOrder).where(PaymentOrder.id == order_id).values(status=PaymentOrder.status)
+                            .execution_options(synchronize_session=False))
+        order = session.get(PaymentOrder, order_id, with_for_update=True, populate_existing=True)
         if order is None:
             raise PaymentError("NOT_FOUND", "no such order", 404)
         return order
@@ -506,5 +506,7 @@ class RazorpayRail:
         if order.status == REFUNDED:
             return kinds == {"CAPTURE": order.amount_paise, "REFUND": -order.amount_paise}
         if order.status == SETTLED:
+            if "REFUND" in kinds:
+                return False
             return kinds.get("CAPTURE") == order.amount_paise and kinds.get("PROVIDER_EARNING", 0) + kinds.get("EKIDO_FEE", 0) + kinds.get("GST", 0) == order.amount_paise
         return True

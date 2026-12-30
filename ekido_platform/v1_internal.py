@@ -109,7 +109,7 @@ def build_internal_router(engine: Engine, internal_token: str, rail: RazorpayRai
     @router.post("/distillations/{distillation_id}/failed", dependencies=[Depends(guard)])
     def distillation_failed(distillation_id: str, body: v1_distill.GenerationFailed, session: Session = Depends(db)) -> dict[str, Any]:
         """The generation job failed (no device, timed out): the customer is refunded in full. Idempotent."""
-        row = v1_distill.fail_generation(session, distillation_id, body.reason, rail)
+        row = v1_distill.fail_generation(session, distillation_id, body.reason, rail, body.generation_job_id)
         return {"distillation_id": row.id, "state": row.state}
 
     @router.post("/distillations/sweep", dependencies=[Depends(guard)])

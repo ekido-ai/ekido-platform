@@ -29,7 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .accounts import AccountError, Principal
-from .models import Base, Timestamped
+from .models import Base, Timestamped, utcnow
 
 LINK_KIND = "ekido.device_link.v1"
 LINK_PATH = "/v1/me/devices"
@@ -126,37 +126,39 @@ def build_my_devices_router(engine: Engine, principal: Callable, devices: Ask, c
             raise _refused()
         return PIECES, str(body.device_id)
 
-    def view(row: UserDevice) -> dict[str, Any]:
+    def view(row: UserDevice) -> tuple[dict[str, Any], bool]:
         shown = {"id": row.id, "kind": row.kind, "linked_at": _aware(row.created_at).isoformat(), "name": None, "platform": None, "state": "unknown",
                  "today_milli_paise": None, "total_milli_paise": None, "done": None, "proofs": []}
         try:
             found = look_up(row.kind, row.ref)
         except AccountError:
-            return shown  # one service being down must not hide the other devices
+            return shown, False  # one service being down must not hide the other devices
         if found is None:
-            return shown
+            return shown, False
+        complete = found.get("complete", True)
         if row.kind == PIECES:
             earned = found["earned"]
             state = "blocked" if found["blocked"] else "online" if found["seconds_since_seen"] < ONLINE_SECONDS else "offline"
             return {**shown, "name": found["hardware"], "platform": found["platform"], "state": state, "today_milli_paise": earned["today"]["milli_paise"],
-                    "total_milli_paise": earned["total"]["milli_paise"], "done": earned["total"]["rows"]}
+                    "total_milli_paise": earned["total"]["milli_paise"], "done": earned["total"]["rows"]}, complete
         today = datetime.now(INDIA).date()
         jobs = found["jobs"]
-        return {**shown, "name": found["gpu_model"] or found["name"], "platform": "computer", "state": "online" if found["status"] == "online" else "offline",
-                "today_milli_paise": 1000 * sum(j["earned_paise"] for j in jobs if datetime.fromisoformat(j["at"]).astimezone(INDIA).date() == today),
+        return {**shown, "name": found["gpu_model"] or found["name"], "platform": "computer", "state": "online" if found["status"].lower() == "online" else "offline",
+                "today_milli_paise": 1000 * sum(j["earned_paise"] for j in jobs if datetime.fromisoformat(j.get("settled_at") or j["at"]).astimezone(INDIA).date() == today),
                 "total_milli_paise": 1000 * found["total_paise"], "done": len(jobs),
-                "proofs": [{"job_id": j["job_id"], "earned_paise": j["earned_paise"], **j["proof"]} for j in jobs[:10]]}
+                "proofs": [{"job_id": j["job_id"], "earned_paise": j["earned_paise"], **j["proof"]} for j in jobs[:10]]}, complete
 
     @router.get("/me/devices")
     def my_devices(response: Response, who: Principal = Depends(signed_in), session: Session = Depends(db)) -> dict[str, Any]:
         rows = session.scalars(select(UserDevice).where(UserDevice.user_id == who.user_id).order_by(UserDevice.created_at)).all()
         session.expunge_all()
         session.close()  # the services are asked without holding a database connection
-        shown = [view(row) for row in rows]
+        answers = [view(row) for row in rows]
+        shown = [device for device, _ in answers]
         known = [d for d in shown if d["total_milli_paise"] is not None]
         response.headers["Cache-Control"] = "no-store"
         return {"devices": shown, "today_milli_paise": sum(d["today_milli_paise"] for d in known), "total_milli_paise": sum(d["total_milli_paise"] for d in known),
-                "complete": len(known) == len(shown)}
+                "complete": all(complete for _, complete in answers)}
 
     @router.post("/me/devices", status_code=201)
     def link(body: Link, who: Principal = Depends(signed_in), session: Session = Depends(db)) -> dict[str, Any]:
@@ -171,12 +173,14 @@ def build_my_devices_router(engine: Engine, principal: Callable, devices: Ask, c
                 session.add(row)
             else:
                 row.user_id = who.user_id
+                row.created_at = utcnow()
             try:
                 session.commit()
             except IntegrityError:  # the same device sent this twice at once
                 session.rollback()
                 raise AccountError("TRY_AGAIN", "Try that once more.", 409) from None
-        return view(row)
+        device, _ = view(row)
+        return device
 
     @router.delete("/me/devices/{link_id}", status_code=204)
     def unlink(link_id: str, who: Principal = Depends(signed_in), session: Session = Depends(db)) -> Response:
