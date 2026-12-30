@@ -198,7 +198,7 @@ def seconds_left(run: BulkRun, now: datetime) -> int | None:
 def view(run: BulkRun, preview: list[dict]) -> dict[str, Any]:
     return {
         "run_id": run.id, "status": run.status, "model_id": run.model_id, "model_name": MODEL_NAME, "file_name": run.file_name,
-        "rows_total": run.rows_total, "rows_done": run.rows_done, "seconds_left": seconds_left(run, utcnow()),
+        "rows_total": run.rows_total, "rows_done": run.rows_done, "rows_to_check": getattr(run, "rows_to_check", 0), "seconds_left": seconds_left(run, utcnow()),
         "price": {"rows_paise": run.price_paise, "gst_paise": run.gst_paise, "total_paise": run.price_paise + run.gst_paise, "charged": False},
         "preview": preview, "error": run.error,
         "created_at": _iso(run.created_at), "started_at": _iso(run.started_at), "finished_at": _iso(run.finished_at),
@@ -268,6 +268,8 @@ def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall,
                 raise unavailable()
             values |= {"status": status, "answers": answers, "error": seen.get("error"), "finished_at": now}
         change(session, run, ACTIVE, **values)
+        # Only while someone looks, so it isn't stored: rows one device answered and another must repeat before they count.
+        run.rows_to_check = int(seen.get("rows_to_check", 0)) if run.status == RUNNING else 0
 
     def refresh(session: Session, run: BulkRun) -> bool:
         """False if the device service couldn't be asked."""
