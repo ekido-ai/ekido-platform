@@ -55,7 +55,7 @@ class FakeDevices:
 
     def view(self, run_id):
         run = self.runs[run_id]
-        return {"run_id": run_id, "status": run["status"], "rows_total": len(run["body"]["prompts"]), "rows_done": run["done"], "error": run["error"]}
+        return {"run_id": run_id, "status": run["status"], "rows_total": len(run["body"]["prompts"]), "rows_done": run["done"], "rows_to_check": run.get("to_check", 0), "error": run["error"]}
 
     def answer(self, run_id, rows, status="running", error=None):
         self.runs[run_id].update(done=rows, status=status, error=error)
@@ -142,9 +142,12 @@ class BulkRuns(unittest.TestCase):
         self.assertEqual((half["status"], half["rows_done"], half["seconds_left"], len(half["preview"])), ("running", 40, None, 20))
         self.assertEqual((half["preview"][0]["row"], half["preview"][0]["input"]), (1, bulk_samples.rows()[0]))
 
+        self.devices.runs[run_id]["to_check"] = 960
+        self.assertEqual((half["rows_to_check"], self.get(run_id)["rows_to_check"]), (0, 960))
+
         self.devices.answer(run_id, 5000, "done")
         end = self.get(run_id)
-        self.assertEqual((end["status"], end["rows_done"], end["seconds_left"]), ("done", 5000, None))
+        self.assertEqual((end["status"], end["rows_done"], end["rows_to_check"], end["seconds_left"]), ("done", 5000, 0, None))
         rows = list(csv.reader(io.StringIO(self.client.get(f"{self.base}/{run_id}/results.csv").text)))
         self.assertEqual((rows[0], len(rows)), (["attributes", "answer"], 5001))
         self.assertEqual([r[0] for r in rows[1:]], list(bulk_samples.rows()))
