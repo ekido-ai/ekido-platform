@@ -69,6 +69,10 @@ class TheDoor(Base):
             uses = {d.call for d in route.dependant.dependencies}
             self.assertIn(guard.inside if route.methods == {"GET"} else guard.confirmed, uses, f"{route.methods} {route.path}")
 
+    def test_a_new_passkey_is_p256_or_rsa_because_windows_cannot_sign_with_p384(self):
+        asked = self.admin.post("/setup/options", {"setup_code": self.setup_code()}).json()
+        self.assertEqual([kind["alg"] for kind in asked["options"]["pubKeyCredParams"]], [-7, -257])
+
     def test_the_setup_code_adds_one_passkey_and_opens(self):
         self.assertEqual(self.admin.set_up().json(), {"state": "open"})
         self.assertEqual(self.client.get("/v1/admin/orgs").status_code, 200)
