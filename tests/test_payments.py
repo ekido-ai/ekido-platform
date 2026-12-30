@@ -434,6 +434,48 @@ class WebhookRaceTests(unittest.TestCase):
         with Session(engine) as session:
             self.assertEqual(session.get(PaymentOrder, order_id).status, REFUNDED)
 
+    def test_two_refunds_of_a_failed_job_at_once_ask_the_gateway_once(self):
+        # The Coordinator asks when a job ends, and its timer asks again for every ended job it still sees.
+        engine = self._file_engine()
+        gateway = FakeGateway()
+        rail = RazorpayRail(gateway, SECRET)
+        with Session(engine) as session:
+            order = rail.create_order(session, org_id=ORG, quote_id="q-two-refunds", quote=quote())
+            order_id, amount = order.id, order.amount_paise
+            pid = gateway.pay(order.gateway_order_id)
+            rail.handle_webhook(session, event("payment.captured", gateway.payments[pid]), sign(event("payment.captured", gateway.payments[pid])), "evt_paid")
+        both_looked = threading.Barrier(2)
+        fetch = gateway.fetch_payment
+
+        def slow_fetch(payment_id):
+            payment = dict(fetch(payment_id))
+            try:
+                both_looked.wait(timeout=1)  # without a lock, both see an unrefunded payment here
+            except threading.BrokenBarrierError:
+                pass
+            return payment
+
+        gateway.fetch_payment = slow_fetch
+        statuses, errors = [], []
+
+        def ask():
+            with Session(engine) as session:
+                try:
+                    statuses.append(rail.refund(session, order_id).status)
+                except Exception as exc:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertEqual((errors, statuses), ([], [REFUNDED, REFUNDED]))
+        self.assertEqual(gateway.calls.count("refund_payment"), 1)
+        with Session(engine) as session:
+            entries = list(session.scalars(select(LedgerEntry).where(LedgerEntry.order_id == order_id, LedgerEntry.kind == "REFUND")))
+            self.assertEqual([e.amount_paise for e in entries], [-amount])
+
     def test_two_concurrent_deliveries_of_the_same_failure_increment_once(self):
         engine = self._file_engine()
         gateway = FakeGateway()

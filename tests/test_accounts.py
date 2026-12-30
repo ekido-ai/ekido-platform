@@ -9,6 +9,7 @@ from sqlalchemy.pool import StaticPool
 from ekido_platform import accounts
 from ekido_platform.accounts import AccountError, ApiKey, LoginToken, Principal, WebSession
 from ekido_platform.models import Base, utcnow
+from ekido_platform import switches  # noqa: F401  (its tables must exist when this file runs alone)
 
 
 class AccountsTest(unittest.TestCase):
