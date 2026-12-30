@@ -48,12 +48,15 @@ class CustomerJobs(unittest.TestCase):
                                        inference_models_root=str(self.root), inference_allowed_engine_hosts="engine"))
         self.state = "RUNNING"
         self.events = timeline()
+        self.proof = (404, {"detail": "no proof for this job"})
 
         def coordinator(method, path):
             if path == f"/jobs/{JOB}":
                 return 200, {"job_id": JOB, "state": self.state, "spec": SPEC, "assigned_provider": DEVICE}
             if path == f"/jobs/{JOB}/timeline":
                 return 200, self.events
+            if path == f"/jobs/{JOB}/proof":
+                return self.proof
             return 404, {"detail": "not found"}
 
         self.app.state.coordinator_get = coordinator
@@ -87,6 +90,27 @@ class CustomerJobs(unittest.TestCase):
         self.assertEqual((body["recipe_id"], body["quality"]["floor"], body["quality"]["score"], body["model_ready"]), ("ticket-sorter-hinglish", 0.8, None, False))
         self.assert_no_device(body)
         self.assert_no_device(self.client.get(f"/v1/orgs/{self.org}/jobs").json())
+
+    def test_the_proof_goes_from_none_to_waiting_to_the_chain(self):
+        def ask():
+            return self.client.get(f"/v1/jobs/{JOB}/proof")
+
+        self.assertEqual(ask().json(), {"status": "none"})
+        self.proof = (200, {"batch": {"status": "WAITING"}})
+        self.assertEqual(ask().json(), {"status": "waiting"})
+        found = {"record": {"job_id": JOB, "terms_hash": "a" * 64}, "index": 0, "tree_size": 1, "path": [], "batch": {"status": "PENDING", "tx_hash": None}}
+        self.proof = (200, {**found, "payouts": {DEVICE["provider_id"]: 5}})
+        self.assertEqual(ask().json(), {"status": "waiting"})
+        found["batch"] = {"status": "ANCHORED", "tx_hash": "0x1", "onchain_id": 1, "count": 1, "root": "0x2"}
+        self.proof = (200, {**found, "payouts": {DEVICE["provider_id"]: 5}})
+        self.assertEqual(ask().json(), {"status": "anchored", **found})  # only the known fields: no split
+        self.proof = (500, None)
+        self.assertEqual(ask().status_code, 502)
+
+    def test_another_teams_proof_looks_missing(self):
+        self.proof = (200, {"batch": {"status": "WAITING"}})
+        self.team("ravi@example.com", "Other")
+        self.assertEqual(self.client.get(f"/v1/jobs/{JOB}/proof").status_code, 404)
 
     def test_only_a_finished_recovery_counts_as_a_move(self):
         def moved(*stages):
