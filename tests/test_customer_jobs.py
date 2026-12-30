@@ -1,4 +1,5 @@
 """Ticket C12: a customer sees their own job's progress and result, and never which devices trained it."""
+import io
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -6,6 +7,7 @@ import re
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 from fastapi.testclient import TestClient
 from sqlalchemy import event
