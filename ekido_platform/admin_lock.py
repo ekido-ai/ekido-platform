@@ -189,6 +189,7 @@ class Lock:
 
     def register_options(self, session: Session, who: Visitor) -> dict:
         webauthn = library()
+        from webauthn.helpers.cose import COSEAlgorithmIdentifier
         from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor, ResidentKeyRequirement,
                                               UserVerificationRequirement)
 
@@ -198,6 +199,9 @@ class Lock:
         row = self._ask(session, who, REGISTER)
         options = webauthn.generate_registration_options(
             rp_id=self.rp_id, rp_name="Ekido admin", user_id=uuid.UUID(who.user_id).bytes if len(who.user_id) == 36 else who.user_id.encode()[:64],
+            # P-256, then RSA. The library's own list starts with P-384: Windows makes such a key, and then the laptop's security chip
+            # can't sign with it ("TPM 2.0: Structure is wrong size", seen on live on 30 December).
+            supported_pub_key_algs=[COSEAlgorithmIdentifier.ECDSA_SHA_256, COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256],
             user_name=who.email, challenge=_raw(row.challenge), exclude_credentials=[PublicKeyCredentialDescriptor(id=_raw(k.credential_id)) for k in known],
             authenticator_selection=AuthenticatorSelectionCriteria(resident_key=ResidentKeyRequirement.PREFERRED,
                                                                    user_verification=UserVerificationRequirement.REQUIRED))
