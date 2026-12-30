@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from ekido_platform.main import Settings, create_app
 from ekido_platform.payments import HELD, REFUNDED, PaymentOrder, RazorpayRail
+from tests.soft_passkey import Admin
 from tests.test_payments import SECRET, FakeGateway, event, quote, sign
 
 SITE = "https://ekido.example"
@@ -19,13 +20,16 @@ class AdminOrders(unittest.TestCase):
                                        session_cookie_secure=False, admin_emails=[OWNER]))
         self.gateway = FakeGateway()
         self.app.state.payment_rail = RazorpayRail(self.gateway, SECRET)
-        self.client = TestClient(self.app)
+        self.client, self.admin = TestClient(self.app), None
 
     def sign_in(self, email):
         with self.assertLogs("ekido_platform.v1_accounts", level="WARNING") as logs:
             self.client.post("/v1/auth/email/start", json={"email": email})
         token = re.search(r"token=([\w-]+)", logs.output[-1]).group(1)
         self.assertEqual(self.client.post("/v1/auth/email/verify", json={"token": token}).status_code, 200)
+        if email == OWNER:
+            self.admin = Admin(self.client, SITE, OWNER)
+            self.assertEqual(self.admin.set_up().status_code, 200)
 
     def paid_order(self):
         rail = self.app.state.payment_rail
@@ -39,10 +43,11 @@ class AdminOrders(unittest.TestCase):
             return order.id
 
     def refund(self, order_id):
-        return self.client.post(f"/v1/admin/orders/{order_id}/refund", headers={"Origin": SITE})
+        path = f"/v1/admin/orders/{order_id}/refund"
+        return self.admin.change("POST", path) if self.admin else self.client.post(path, headers={"Origin": SITE})
 
     def audit(self):
-        return [(a["action"], a["target"], a["outcome"]) for a in self.client.get("/v1/admin/audit").json()]
+        return [(a["action"], a["target"], a["outcome"]) for a in self.client.get("/v1/admin/audit").json() if a["action"] != "passkey.add"]
 
     def test_only_the_owner_sees_and_refunds_orders(self):
         order_id = self.paid_order()

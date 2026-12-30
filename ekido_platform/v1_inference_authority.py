@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from .accounts import AccountError, ApiKey, InferenceUsage, JobOwner
 from .models import utcnow
+from .switches import refuse_if_paused, refuse_paused_team
 
 
 class Reserve(BaseModel):
@@ -160,6 +161,8 @@ def build_inference_authority(engine: Engine, model_root: str, internal_token: s
             key = session.scalar(select(ApiKey).where(ApiKey.key_hash == hashlib.sha256(key_secret.encode()).hexdigest()).with_for_update())
             if key is None or key.revoked_at is not None:
                 raise AccountError("INVALID_KEY", "Invalid or revoked API key.", 401)
+            refuse_paused_team(session, key.org_id)
+            refuse_if_paused(session, "model_answers")
             if "models.predict" not in key.scopes:
                 raise AccountError("FORBIDDEN", "API key needs models.predict.", 403)
             try:

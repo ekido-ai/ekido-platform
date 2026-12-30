@@ -84,6 +84,7 @@ class Org(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: _prefixed("org"))
     name: Mapped[str] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # by the admin area: keys stop, nothing new starts
 
 
 class OrgMember(Timestamped, Base):
@@ -245,6 +246,9 @@ def _use_login(session: Session, row: LoginToken, now: datetime) -> tuple[User, 
         raise AccountError("LINK_INVALID", "This sign-in link has expired or was already used. Ask for a new one.", 401)
     address = session.scalar(select(UserEmail).where(UserEmail.email == row.email))
     if address is None:
+        from .switches import refuse_if_paused
+
+        refuse_if_paused(session, "sign_ups")  # before anything is saved, so the link still works when sign-ups are open again
         user = User()
         session.add(user)
         session.flush()
@@ -459,7 +463,7 @@ def principal_for_key(session: Session, secret: str, now: datetime | None = None
     if not secret.startswith(("ek_test_", "ek_live_")):
         return None
     key = session.scalar(select(ApiKey).where(ApiKey.key_hash == _hash(secret)))
-    if key is None or key.revoked_at is not None:
+    if key is None or key.revoked_at is not None or session.scalar(select(Org.paused_at).where(Org.id == key.org_id)) is not None:
         return None
     key.last_used_at = now or utcnow()
     session.commit()

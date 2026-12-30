@@ -16,6 +16,7 @@ from ekido_platform.main import Settings, create_app
 from ekido_platform.v1_admin import AdminAction
 from ekido_platform.v1_assistant import REPLIES, AssistantTeam, AssistantUnsupported, RateLimit
 from ekido_platform.v1_datasets import Dataset
+from tests.soft_passkey import Admin
 
 SITE = 'https://ekido.example'
 OWNER = 'piyush@example.com'
@@ -344,17 +345,20 @@ class AdminSwitch(unittest.TestCase):
             self.client.post('/v1/auth/email/start', json={'email': email})
         token = re.search(r'token=([\w-]+)', logs.output[-1]).group(1)
         self.assertEqual(self.client.post('/v1/auth/email/verify', json={'token': token}).status_code, 200)
+        if email == OWNER:
+            self.admin = Admin(self.client, SITE, OWNER)
+            self.assertEqual(self.admin.set_up().status_code, 200)
 
     def test_the_owner_switches_a_team_on_and_it_is_audited(self):
         self.sign_in(OWNER)
         org_id = self.client.post('/v1/orgs', json={'name': 'Sharma Electronics'}, headers=self.origin).json()['org_id']
         self.assertEqual(self.client.get('/v1/admin/assistant/teams').json(), [{'org_id': org_id, 'team': 'Sharma Electronics', 'enabled': False}])
-        on = self.client.put(f'/v1/admin/assistant/teams/{org_id}', json={'enabled': True}, headers=self.origin)
+        on = self.admin.change('PUT', f'/v1/admin/assistant/teams/{org_id}', {'enabled': True})
         self.assertEqual((on.status_code, on.json()), (200, {'org_id': org_id, 'enabled': True}))
         self.assertTrue(self.client.get('/v1/admin/assistant/teams').json()[0]['enabled'])
-        self.client.put(f'/v1/admin/assistant/teams/{org_id}', json={'enabled': False}, headers=self.origin)
+        self.admin.change('PUT', f'/v1/admin/assistant/teams/{org_id}', {'enabled': False})
         with Session(self.app.state.engine) as session:
-            audit = [(a.action, a.target, a.detail) for a in session.scalars(select(AdminAction).order_by(AdminAction.at))]
+            audit = [(a.action, a.target, a.detail) for a in session.scalars(select(AdminAction).where(AdminAction.action != 'passkey.add').order_by(AdminAction.at))]
         self.assertEqual(audit, [('assistant.switch', org_id, {'from': False, 'to': True}), ('assistant.switch', org_id, {'from': True, 'to': False})])
 
     def test_only_the_owner_can_switch_and_the_body_is_strict(self):
@@ -365,8 +369,8 @@ class AdminSwitch(unittest.TestCase):
         self.sign_in(OWNER)
         for body in ({'enabled': 'yes'}, {'enabled': True, 'x': 1}, {}):
             with self.subTest(body=body):
-                self.assertEqual(self.client.put(f'/v1/admin/assistant/teams/{org_id}', json=body, headers=self.origin).status_code, 422)
-        self.assertEqual(self.client.put('/v1/admin/assistant/teams/org_nope', json={'enabled': True}, headers=self.origin).status_code, 404)
+                self.assertEqual(self.admin.change('PUT', f'/v1/admin/assistant/teams/{org_id}', body).status_code, 422)
+        self.assertEqual(self.admin.change('PUT', '/v1/admin/assistant/teams/org_nope', {'enabled': True}).status_code, 404)
 
     def test_the_owner_sees_what_people_asked_for_by_kind_and_count_only(self):
         from datetime import date

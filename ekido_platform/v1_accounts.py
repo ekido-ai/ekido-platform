@@ -31,6 +31,9 @@ class EmailSender(Protocol):
     def send_login_link(self, email: str, link: str, code: str) -> None:
         """Delivers a one-time sign-in link to the address, and the code that does the same in the app."""
 
+    def send_notice(self, email: str, subject: str, text: str) -> None:
+        """Delivers a short plain-text notice, for example that an admin passkey was added."""
+
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         """Delivers a team invite: the same kind of one-time sign-in link, in an email that names the team and inviter."""
 
@@ -44,6 +47,9 @@ class NoEmail:
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         raise AccountError("EMAIL_UNAVAILABLE", "Email isn't set up on this server yet, so invites can't be sent.", 503)
 
+    def send_notice(self, email: str, subject: str, text: str) -> None:
+        raise AccountError("EMAIL_UNAVAILABLE", "Email isn't set up on this server yet.", 503)
+
 
 class LogEmail:
     """Development only: writes the link to the server log instead of sending it."""
@@ -53,6 +59,9 @@ class LogEmail:
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         log.warning("invite to %s for %s (EMAIL_SENDER=log, not for production): %s", emails.one_line(invite.team, 80), email, link)
+
+    def send_notice(self, email: str, subject: str, text: str) -> None:
+        log.warning("notice for %s (EMAIL_SENDER=log): %s", email, subject)
 
 
 class SesEmail:
@@ -71,6 +80,9 @@ class SesEmail:
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         body = {"Text": {"Data": emails.invite_text(invite, link)}, "Html": {"Data": emails.invite_html(invite, link)}}
         self._send(email, emails.invite_subject(invite), body)
+
+    def send_notice(self, email: str, subject: str, text: str) -> None:
+        self._send(email, subject, {"Text": {"Data": text}})
 
     def _send(self, email: str, subject: str, body: dict) -> None:
         try:
@@ -93,6 +105,9 @@ class SmtpEmail:
 
     def send_invite(self, email: str, link: str, invite: Invite) -> None:
         self._send(email, emails.invite_subject(invite), emails.invite_text(invite, link), emails.invite_html(invite, link))
+
+    def send_notice(self, email: str, subject: str, text: str) -> None:
+        self._send(email, emails.one_line(subject, 120), text)
 
     def _send(self, email: str, subject: str, text: str, html: str | None = None) -> None:
         from email.message import EmailMessage
@@ -169,7 +184,7 @@ def error(exc: AccountError) -> JSONResponse:
 
 
 def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_origins: list[str], cookie_secure: bool = True,
-                 cache: Cache | None = None) -> tuple[APIRouter, Callable]:
+                 cache: Cache | None = None, emails_allowed: Callable[[Request], bool] = lambda _: True) -> tuple[APIRouter, Callable]:
     """Returns the router and the `principal` dependency, so other /v1 routes can require a caller."""
     router = APIRouter(prefix="/v1")
     origins = set(allowed_origins)
@@ -226,7 +241,10 @@ def build_router(engine: Engine, *, sender: EmailSender, site_url: str, allowed_
         return who
 
     @router.post("/auth/email/start", status_code=202)
-    def email_start(body: EmailStart, session: Session = Depends(db)) -> dict[str, Any]:
+    def email_start(body: EmailStart, request: Request, session: Session = Depends(db)) -> dict[str, Any]:
+        # Per address there is a limit already (check_link_quota). This one stops one visitor from mailing many addresses.
+        if not emails_allowed(request):
+            raise AccountError("RATE_LIMITED", "Too many sign-in emails from here. Wait ten minutes.", 429, {"retry_after": 600})
         token = accounts.start_login(session, body.email)
         code = accounts.add_code(session, token)
         session.close()

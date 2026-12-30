@@ -9,6 +9,8 @@ from fastapi.testclient import TestClient
 
 from ekido_platform.main import Settings, create_app
 
+from tests.soft_passkey import Admin
+
 SITE = "https://ekido.example"
 OWNER = "piyush@example.com"
 
@@ -75,6 +77,9 @@ class AdminArea(unittest.TestCase):
             self.client.post("/v1/auth/email/start", json={"email": email})
         token = re.search(r"token=([\w-]+)", logs.output[-1]).group(1)
         self.assertEqual(self.client.post("/v1/auth/email/verify", json={"token": token}).status_code, 200)
+        if email == OWNER:
+            self.admin = Admin(self.client, SITE, OWNER)
+            self.assertEqual(self.admin.set_up().status_code, 200)
 
     def test_only_the_listed_owner_gets_in(self):
         self.assertEqual(self.client.get("/v1/admin/orgs").status_code, 401)  # not signed in
@@ -105,12 +110,12 @@ class AdminArea(unittest.TestCase):
 
     def test_cancel_is_done_by_the_coordinator_and_every_attempt_is_logged(self):
         self.sign_in(OWNER)
-        self.assertEqual(self.client.post("/v1/admin/jobs/job-1/cancel", headers={"Origin": SITE}).json()["state"], "CANCELLED")
-        refused = self.client.post("/v1/admin/jobs/job-2/cancel", headers={"Origin": SITE})
+        self.assertEqual(self.admin.change("POST", "/v1/admin/jobs/job-1/cancel").json()["state"], "CANCELLED")
+        refused = self.admin.change("POST", "/v1/admin/jobs/job-2/cancel")
         self.assertEqual(refused.status_code, 409)
         self.assertIn("illegal transition", refused.json()["detail"])
         audit = self.client.get("/v1/admin/audit").json()
-        self.assertEqual([(a["action"], a["target"], a["outcome"], a["email"]) for a in audit],
+        self.assertEqual([(a["action"], a["target"], a["outcome"], a["email"]) for a in audit if a["action"] != "passkey.add"],
                          [("job.cancel", "job-2", "refused", OWNER), ("job.cancel", "job-1", "done", OWNER)])
 
     def test_admin_changes_need_an_allowed_origin(self):

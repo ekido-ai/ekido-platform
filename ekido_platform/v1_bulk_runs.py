@@ -35,6 +35,7 @@ from . import accounts, bulk_samples
 from .accounts import AccountError, Principal
 from .models import Base, Timestamped, utcnow
 from .request_id import forward_request_id
+from .switches import refuse_if_paused, refuse_paused_team
 
 log = logging.getLogger(__name__)
 
@@ -380,6 +381,8 @@ def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall,
         run = own(session, org_id, run_id)
         refresh(session, run)
         if run.status == QUOTED:
+            refuse_paused_team(session, org_id)
+            refuse_if_paused(session, "bulk_runs")
             ask("POST", "/internal/runs", {"run_id": run.id, "label": LABEL, "model": model.model_dump(), "max_tokens": MAX_TOKENS,
                                            "prompts": [bulk_samples.prompt(row) for row in run.rows]})
             if not change(session, run, (QUOTED,), status=QUEUED, started_at=utcnow(), model_sha256=model.sha256) and run.status == CANCELLED:
@@ -388,16 +391,22 @@ def build_bulk_router(engine: Engine, principal: Callable, devices: DevicesCall,
             raise AccountError("NOT_READY", "This run has already ended.", 409)
         return view(run, [])
 
-    @router.post("/{run_id}/cancel")
-    def cancel(org_id: str, run_id: str, _: Principal = Depends(member), session: Session = Depends(db)) -> dict[str, Any]:
-        run = own(session, org_id, run_id)
+    def stop(session: Session, run: BulkRun) -> None:
         if run.status == QUOTED and change(session, run, (QUOTED,), status=CANCELLED, finished_at=utcnow()):
-            return view(run, [])
+            return
         if run.status in ACTIVE:
             settle(session, run, ask("POST", f"/internal/runs/{run.id}/cancel"))
             if run.status == CANCELLED:
-                return view(run, preview(run))
+                return
         raise AccountError("NOT_READY", "This run has already ended.", 409)
+
+    router.stop_run = stop  # the admin area stops a run the same way
+
+    @router.post("/{run_id}/cancel")
+    def cancel(org_id: str, run_id: str, _: Principal = Depends(member), session: Session = Depends(db)) -> dict[str, Any]:
+        run = own(session, org_id, run_id)
+        stop(session, run)
+        return view(run, preview(run))
 
     @router.get("/{run_id}/results.csv")
     def results(org_id: str, run_id: str, _: Principal = Depends(member), session: Session = Depends(db)) -> Response:
