@@ -275,6 +275,11 @@ class Starting(Base):
         listed = self.client("asha@example.com").get(f"/v1/orgs/{self.org}/distillations")
         self.assertEqual([(d["distillation_id"], d["state"], d["recipe_id"]) for d in listed.json()], [(did, "GENERATING", "ticket-sorter-hinglish")])
         self.assertNotIn("sample", listed.json()[0])
+        shown = self.client("asha@example.com").get(self.url(did)).json()
+        self.assertEqual(shown["recipe_id"], "ticket-sorter-hinglish")
+        self.assertEqual(shown["created_at"], listed.json()[0]["created_at"])
+        self.assertEqual(shown["columns"], {"input": "text", "answer": "label"})
+        self.assertNotIn("refund", shown)
         self.assertEqual(self.client("ravi@example.com").get(f"/v1/orgs/{self.org}/distillations").status_code, 404)
 
     def test_only_owners_and_admins_start(self):
@@ -290,6 +295,9 @@ class WhenGenerationEnds(Base):
         self.assertTrue(all(0 <= i < 970 for i in row.sample))
         shown = self.client("asha@example.com").get(self.url(did)).json()
         self.assertEqual(len(shown["sample"]), 20)
+        self.assertEqual((shown["recipe_id"], shown["columns"]), ("ticket-sorter-hinglish", {"input": "text", "answer": "label"}))
+        self.assertIn("created_at", shown)
+        self.assertNotIn("refund", shown)
         self.assertTrue(all(x["text"].startswith("generated ticket") for x in shown["sample"]))  # never a seed or a test row
         self.assertFalse(any("held back test ticket" in x["text"] for x in shown["sample"]))
         self.assertEqual(self.order_status(order_id), "HELD")  # nothing refunded
@@ -503,9 +511,115 @@ class Review(Base):
         _, did, _ = self.in_review()
         other = self.org_for("ravi@example.com", "Ravi")
         c = self.client("ravi@example.com")
-        for call in (c.get(f"/v1/orgs/{other}/distillations/{did}"), c.post(f"/v1/orgs/{other}/distillations/{did}/approve"), c.post(f"/v1/orgs/{other}/distillations/{did}/reject")):
+        sample_idx = self.row(did).sample[0]
+        for call in (
+            c.get(f"/v1/orgs/{other}/distillations/{did}"),
+            c.post(f"/v1/orgs/{other}/distillations/{did}/remove", json={"indices": [sample_idx]}),
+            c.post(f"/v1/orgs/{other}/distillations/{did}/restore", json={"indices": [sample_idx]}),
+            c.post(f"/v1/orgs/{other}/distillations/{did}/approve"),
+            c.post(f"/v1/orgs/{other}/distillations/{did}/reject"),
+        ):
             self.assertEqual(call.status_code, 404)
         self.assertEqual(c.get(f"/v1/orgs/{self.org}/distillations/{did}").status_code, 404)  # not a member of her team: it looks missing, not forbidden
+        self.assertEqual(c.post(self.url(did, "/restore"), json={"indices": [sample_idx]}).status_code, 404)
+
+    def invite_member(self, email="member@example.com"):
+        owner = self.client("asha@example.com")
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING"):
+            invited = owner.post(f"/v1/orgs/{self.org}/members", json={"email": email, "role": "member"})
+        self.assertEqual(invited.status_code, 202, invited.text)
+        return self.client(email)
+
+    def test_restoring_a_removed_row_works_is_safe_twice_and_puts_it_back_in_training(self):
+        _, did, _ = self.in_review()
+        c = self.client("asha@example.com")
+        sample = self.row(did).sample
+        c.post(self.url(did, "/remove"), json={"indices": sample[:6]})
+        r = c.post(self.url(did, "/restore"), json={"indices": [sample[0]]})
+        self.assertEqual((r.status_code, r.json()["removed"], r.json()["suggest_regenerate"]), (200, 5, False))
+        by_index = {x["index"]: x["removed"] for x in r.json()["sample"]}
+        self.assertIs(by_index[sample[0]], False)
+        self.assertTrue(all(by_index[i] for i in sample[1:6]))
+        # Calling restore twice on the same row is safe and changes nothing more.
+        again = c.post(self.url(did, "/restore"), json={"indices": [sample[0]]})
+        self.assertEqual((again.status_code, again.json()["removed"]), (200, 5))
+        # Calling restore on a row that was never removed (but is in the sample) is also safe.
+        untouched = c.post(self.url(did, "/restore"), json={"indices": [sample[10]]})
+        self.assertEqual((untouched.status_code, untouched.json()["removed"]), (200, 5))
+        # Approving includes the restored row and still omits the remaining removed ones.
+        gen_rows = [json.loads(line) for line in self.row(did).generated.decode().splitlines()]
+        approved = c.post(self.url(did, "/approve"))
+        self.assertEqual(approved.status_code, 201, approved.text)
+        with Session(self.engine) as s:
+            combined = s.get(Dataset, self.row(did).training_dataset_id)
+            train_texts = {x["text"] for x in split_rows(combined.content, "train")}
+            self.assertEqual(len(split_rows(combined.content, "train")), 30 + 970 - 5)
+            self.assertIn(gen_rows[sample[0]]["text"], train_texts)
+            self.assertTrue(all(gen_rows[i]["text"] not in train_texts for i in sample[1:6]))
+
+    def test_restore_checks_sample_state_and_member_rights(self):
+        _, did, _ = self.in_review()
+        c = self.client("asha@example.com")
+        sample = self.row(did).sample
+        outside = next(i for i in range(970) if i not in sample)
+        r_out = c.post(self.url(did, "/restore"), json={"indices": [outside]})
+        self.assertEqual((r_out.status_code, r_out.json()["error"]), (422, "NOT_IN_SAMPLE"))
+        self.assertEqual(c.post(self.url(did, "/restore"), json={"indices": []}).status_code, 422)
+        member = self.invite_member()
+        self.assertEqual(member.get(self.url(did)).status_code, 200)  # members can still read
+        self.assertEqual((member.post(self.url(did, "/remove"), json={"indices": [sample[0]]}).status_code), 403)
+        self.assertEqual((member.post(self.url(did, "/restore"), json={"indices": [sample[0]]}).status_code), 403)
+        # Never after approval (or in training).
+        c.post(self.url(did, "/remove"), json={"indices": [sample[0]]})
+        self.assertEqual(c.post(self.url(did, "/approve")).status_code, 201)
+        after = c.post(self.url(did, "/restore"), json={"indices": [sample[0]]})
+        self.assertEqual((after.status_code, after.json()["error"]), (409, "NOT_IN_REVIEW"))
+        # Also refused while GENERATING.
+        order_id, _ = self.paid_order(variant=" gen")
+        gen_did = self.start(order_id).json()["distillation_id"]
+        self.assertEqual(c.post(self.url(gen_did, "/restore"), json={"indices": [1]}).status_code, 409)
+
+    def test_concurrent_remove_and_restore_never_lose_a_change(self):
+        import threading
+
+        _, did, _ = self.in_review()
+        sample = self.row(did).sample
+        owner = self.client("asha@example.com")
+        # Start with sample[0] already removed.
+        self.assertEqual(owner.post(self.url(did, "/remove"), json={"indices": [sample[0]]}).status_code, 200)
+
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING"):
+            invited = owner.post(f"/v1/orgs/{self.org}/members", json={"email": "admin2@example.com", "role": "admin"})
+        self.assertEqual(invited.status_code, 202, invited.text)
+        admin2 = self.client("admin2@example.com")
+
+        # Separate TestClients (and SQLite connections) race removing sample[1] vs restoring sample[0].
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def do_call(name, client, path, idx):
+            barrier.wait()
+            results[name] = client.post(self.url(did, path), json={"indices": [idx]})
+
+        t1 = threading.Thread(target=do_call, args=("remove", owner, "/remove", sample[1]))
+        t2 = threading.Thread(target=do_call, args=("restore", admin2, "/restore", sample[0]))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        failed = {k: r.status_code for k, r in results.items() if r.status_code != 200}
+        final_removed = set(self.row(did).removed)
+        if not failed:
+            # Both succeeded: neither change was lost.
+            self.assertEqual(final_removed, {sample[1]})
+        else:
+            # If one errored due to contention, the other's change must still be intact.
+            self.assertIn(len(failed), (1,))
+            if "remove" not in failed:
+                self.assertEqual(final_removed, {sample[0], sample[1]})
+            else:
+                self.assertEqual(final_removed, set())
 
 
 class Approving(Base):
@@ -684,16 +798,55 @@ class Rejecting(Base):
         self.assertEqual(self.order_status(order_id), "REFUNDED")
         self.assertEqual([amount for _, amount in self.razorpay.refunds], [quote["total_paise"]])
         self.assertEqual(self.coordinator.posted("/jobs"), [])
+        shown = c.get(self.url(did)).json()
+        self.assertEqual(shown["refund"], {"status": "refunded", "amount_paise": quote["total_paise"]})
+        self.assertEqual(shown["recipe_id"], "ticket-sorter-hinglish")
+        self.assertEqual(shown["columns"], {"input": "text", "answer": "label"})
+        self.assertIn("created_at", shown)
 
     def test_a_refund_that_failed_is_retried_when_the_customer_asks_again(self):
-        order_id, did, _ = self.in_review()
+        order_id, did, quote = self.in_review()
         c = self.client("asha@example.com")
         self.razorpay.refund_fails = True
         self.assertGreaterEqual(c.post(self.url(did, "/reject")).status_code, 500)
         self.assertEqual((self.row(did).state, self.order_status(order_id)), ("REJECTED", "HELD"))
+        before = c.get(self.url(did)).json()
+        self.assertEqual(before["refund"], {"status": "retry", "amount_paise": quote["total_paise"]})
         self.razorpay.refund_fails = False
         self.assertEqual(c.post(self.url(did, "/reject")).status_code, 200)
         self.assertEqual((self.order_status(order_id), len(self.razorpay.refunds)), ("REFUNDED", 1))
+        after = c.get(self.url(did)).json()
+        self.assertEqual(after["refund"], {"status": "refunded", "amount_paise": quote["total_paise"]})
+
+    def test_failed_distillation_reports_honest_refund_state(self):
+        order_id, quote = self.paid_order()
+        did = self.start(order_id).json()["distillation_id"]
+        c = self.client("asha@example.com")
+        self.razorpay.refund_fails = True
+        self.assertGreaterEqual(self.report(did, passed=False).status_code, 500)
+        self.assertEqual(c.get(self.url(did)).json()["refund"], {"status": "retry", "amount_paise": quote["total_paise"]})
+        self.razorpay.refund_fails = False
+        self.assertEqual(self.report(did, passed=False).status_code, 200)
+        self.assertEqual(c.get(self.url(did)).json()["refund"], {"status": "refunded", "amount_paise": quote["total_paise"]})
+
+    def test_get_never_says_refunded_without_a_matching_ledger_entry(self):
+        for status, expected_status, expected_amount in (
+            ("REFUNDED", "pending", None),  # status flipped without a REFUND ledger entry
+            ("NEEDS_REVIEW", "pending", None),
+            ("CREATED", "none", 0),
+            ("SETTLED", "none", 0),
+        ):
+            with self.subTest(order_status=status):
+                self.setUp()
+                order_id, did, quote = self.in_review()
+                with Session(self.engine) as s:
+                    s.get(Distillation, did).state = "FAILED"
+                    s.get(PaymentOrder, order_id).status = status
+                    s.commit()
+                refund = self.client("asha@example.com").get(self.url(did)).json()["refund"]
+                self.assertEqual(refund["status"], expected_status)
+                self.assertNotEqual(refund["status"], "refunded")
+                self.assertEqual(refund["amount_paise"], quote["total_paise"] if expected_amount is None else expected_amount)
 
     def test_once_training_has_started_it_cannot_be_rejected(self):
         order_id, did, _ = self.in_review()

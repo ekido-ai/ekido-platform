@@ -43,6 +43,7 @@ from .switches import refuse_if_paused, refuse_paused_team
 from .trusted_proxies import Networks, proxy_client
 
 MAX_TRAIN_ROWS, MIN_TEST_ROWS, MAX_TEST_ROWS = 20_000, 20, 5_000
+MIN_SEED_ROWS = 30
 MAX_CELL_CHARS = 8_000
 MAX_DATASET_BYTES = 20 * 1024 * 1024
 PROBLEMS_SHOWN = 50
@@ -93,9 +94,14 @@ class NewQuote(BaseModel):
 
 def recipe_view(r, few_examples: frozenset[str] = frozenset()) -> dict[str, Any]:
     source, target = r.columns
-    return {"recipe_id": r.recipe_id, "title": r.title, "task": r.task, "columns": {"input": source, "answer": target},
-            "labels": list(r.labels), "metric": r.metric, "floor": r.floor, "quality_terms": r.plain_words(100).replace("100 ", ""),
-            "few_examples": r.recipe_id in few_examples}
+    offered = r.recipe_id in few_examples
+    view: dict[str, Any] = {"recipe_id": r.recipe_id, "title": r.title, "task": r.task, "columns": {"input": source, "answer": target},
+                            "labels": list(r.labels), "metric": r.metric, "floor": r.floor, "quality_terms": r.plain_words(100).replace("100 ", ""),
+                            "few_examples": offered}
+    if offered:
+        view["few_examples_limits"] = {"min_train_rows": MIN_SEED_ROWS, "max_train_rows": distill_contract.MAX_SEED_ROWS,
+                                       "min_test_rows": MIN_TEST_ROWS}
+    return view
 
 
 # An estimate asks for no sign-in, so it is cheap and answers every caller the same: it prices two row counts, stores nothing and signs
@@ -329,6 +335,9 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
         if body.distill:  # refused here, before anyone pays for something that cannot start
             if dataset.recipe_id not in few_examples:
                 raise AccountError("FEW_EXAMPLES_UNAVAILABLE", "Ekido can't write more examples for this task yet.", 409)
+            if dataset.train_rows < MIN_SEED_ROWS:
+                raise AccountError("TOO_FEW_SEEDS", f"Ekido writes more examples from at least {MIN_SEED_ROWS} training rows. "
+                                   "Add more examples to ask for them.", 422)
             if dataset.train_rows > distill_contract.MAX_SEED_ROWS:
                 raise AccountError("TOO_MANY_SEEDS", f"Ekido writes more examples from at most {distill_contract.MAX_SEED_ROWS} training rows. "
                                    "With this many, train on your own rows.", 422)
