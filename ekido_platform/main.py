@@ -185,15 +185,28 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         rail.cache = cache
     app.state.payment_rail = rail
     app.state.plans = None
+    configured_plan_ids = {k: v for k, v in (("starter", settings.razorpay_plan_starter), ("business", settings.razorpay_plan_business)) if v}
     if rail is not None and settings.razorpay_plan_starter and settings.razorpay_plan_business:
         from .plans import PlansService
 
-        app.state.plans = PlansService(rail.gateway, {"starter": settings.razorpay_plan_starter, "business": settings.razorpay_plan_business})
+        app.state.plans = PlansService(rail.gateway, configured_plan_ids)
         rail.on_subscription_event = app.state.plans.sync_subscription
+    elif rail is not None and getattr(rail.gateway, "test_mode", False):
+        from .plans import PlansService
+
+        lazy_plans = PlansService(rail.gateway, configured_plan_ids, allow_lazy_create=True)
+        rail.on_subscription_event = lazy_plans.sync_subscription
     app.include_router(build_payments_router(engine, rail))
     from .v1_plans import build_plans_router
 
-    app.include_router(build_plans_router(engine, principal, lambda: getattr(app.state, "plans", None)))
+    app.include_router(build_plans_router(
+        engine,
+        principal,
+        lambda: getattr(app.state, "plans", None),
+        payment_rail=lambda: getattr(app.state, "payment_rail", None),
+        configured_plan_ids=configured_plan_ids,
+        admin_emails=settings.admin_emails,
+    ))
 
     from .invoices import Party
     from .v1_invoices import build_invoices_router
@@ -259,8 +272,12 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
         from sqlalchemy import delete, select
 
         row = session.scalar(select(plans.TeamPlan).where(plans.TeamPlan.org_id == org_id))
-        if row is not None and row.status == plans.ACTIVE and row.subscription_id and app.state.plans is not None:
-            app.state.plans.gateway.cancel_subscription(row.subscription_id, at_cycle_end=True)
+        active_rail = getattr(app.state, "payment_rail", None)
+        if row is not None and row.status == plans.ACTIVE and row.subscription_id:
+            if app.state.plans is not None:
+                app.state.plans.gateway.cancel_subscription(row.subscription_id, at_cycle_end=True)
+            elif active_rail is not None and getattr(active_rail.gateway, "test_mode", False):
+                active_rail.gateway.cancel_subscription(row.subscription_id, at_cycle_end=True)
         session.execute(delete(plans.PlanUsage).where(plans.PlanUsage.org_id == org_id))
         session.execute(delete(plans.TeamPlan).where(plans.TeamPlan.org_id == org_id))
 

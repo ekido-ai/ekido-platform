@@ -45,6 +45,11 @@ class Pause(BaseModel):
     paused: bool
 
 
+class PlansVisibility(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    visible: bool
+
+
 class AdminAction(Base):
     """One change made from the admin area: who, when, what and on what."""
 
@@ -322,6 +327,26 @@ def build_admin_router(engine: Engine, guard: Guard, coordinator: CoordinatorCal
         session.commit()
         log(session, who, "switch", name, "done", {"paused": {"from": before, "to": body.paused}})
         return {"name": name, "paused": body.paused}
+
+    @router.get("/plans/visibility")
+    def plans_visibility(who: Visitor = Depends(admin), session: Session = Depends(db)) -> dict[str, Any]:
+        """Whether the /plans page is visible to customers (default off)."""
+        from .switches import SiteSwitch
+
+        row = session.get(SiteSwitch, "plans_visible")
+        return {
+            "visible": bool(row.enabled) if row is not None else False,
+            "updated_at": _aware(row.updated_at).isoformat() if row is not None and row.updated_at else None,
+        }
+
+    @router.put("/plans/visibility")
+    def set_plans_visibility(body: PlansVisibility, who: Visitor = Depends(change), session: Session = Depends(db)) -> dict[str, Any]:
+        """Show or hide the /plans page for customers. Every change is written to the audit log."""
+        from .switches import set_switch
+
+        before = set_switch(session, "plans_visible", body.visible)
+        log(session, who, "plans.visibility", "plans_visible", "done", {"from": before, "to": body.visible})
+        return {"visible": body.visible}
 
     @router.get("/phones")
     def phones(who: Visitor = Depends(admin)) -> list[dict[str, Any]]:

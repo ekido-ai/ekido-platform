@@ -142,6 +142,9 @@ class Gateway(Protocol):
     def list_payments(self, *, from_ts: int, to_ts: int) -> list[dict]:
         """Every payment in the time window."""
 
+    def create_plan(self, *, period: str, interval: int, name: str, amount_paise: int, currency: str, description: str = "", notes: dict | None = None) -> dict:
+        """Create a recurring billing plan in test mode; returns its id."""
+
     def create_subscription(self, *, plan_id: str, total_count: int, notes: dict) -> dict:
         """Start a monthly subscription on a Razorpay plan; returns its id and status."""
 
@@ -164,6 +167,7 @@ class RazorpayHttpGateway:
             raise PaymentError("LIVE_KEY_REFUSED", "only Razorpay test keys (rzp_test_...) are accepted in this build", 500)
         if not key_secret:
             raise PaymentError("NOT_CONFIGURED", "the Razorpay key secret is missing", 500)
+        self.test_mode = key_id.startswith("rzp_test_")
         self._auth = "Basic " + base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
         self._base, self._timeout = base_url.rstrip("/"), timeout
         self._open = opener or (lambda request, timeout: urllib.request.urlopen(request, timeout=timeout))  # noqa: S310 (fixed https base)
@@ -188,6 +192,17 @@ class RazorpayHttpGateway:
 
     def refund_payment(self, payment_id: str, amount_paise: int, *, receipt: str) -> dict:
         return self._call("POST", f"/payments/{payment_id}/refund", {"amount": amount_paise, "receipt": receipt})
+
+    def create_plan(self, *, period: str, interval: int, name: str, amount_paise: int, currency: str, description: str = "", notes: dict | None = None) -> dict:
+        if not self.test_mode:
+            raise PaymentError("LIVE_KEY_REFUSED", "Razorpay plans can only be created in test mode", 500)
+        item: dict[str, Any] = {"name": name, "amount": amount_paise, "currency": currency}
+        if description:
+            item["description"] = description
+        body: dict[str, Any] = {"period": period, "interval": interval, "item": item}
+        if notes:
+            body["notes"] = notes
+        return self._call("POST", "/plans", body)
 
     def create_subscription(self, *, plan_id: str, total_count: int, notes: dict) -> dict:
         return self._call("POST", "/subscriptions", {"plan_id": plan_id, "total_count": total_count, "customer_notify": 1, "notes": notes})

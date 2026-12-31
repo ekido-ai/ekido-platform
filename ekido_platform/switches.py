@@ -7,13 +7,14 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, String
+from sqlalchemy import Boolean, DateTime, String
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .accounts import AccountError, Org
 from .models import Base, utcnow
 
 SWITCHES = ("orders", "bulk_runs", "sign_ups", "model_answers")
+SITE_SWITCHES = ("plans_visible",)
 
 
 class PausedPart(Base):
@@ -22,6 +23,32 @@ class PausedPart(Base):
     __tablename__ = "paused_parts"
     name: Mapped[str] = mapped_column(String(32), primary_key=True)
     since: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SiteSwitch(Base):
+    """A site-wide switch that defaults to off until turned on in the admin area."""
+
+    __tablename__ = "site_switches"
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+def is_switch_enabled(session: Session, name: str) -> bool:
+    row = session.get(SiteSwitch, name)
+    return bool(row.enabled) if row is not None else False
+
+
+def set_switch(session: Session, name: str, enabled: bool) -> bool:
+    """Persist a site-wide switch and return its previous value."""
+    row = session.get(SiteSwitch, name)
+    before = bool(row.enabled) if row is not None else False
+    if row is None:
+        session.add(SiteSwitch(name=name, enabled=enabled, updated_at=utcnow()))
+    else:
+        row.enabled, row.updated_at = enabled, utcnow()
+    session.commit()
+    return before
 
 
 def refuse_if_paused(session: Session, name: str) -> None:
