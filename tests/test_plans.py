@@ -18,8 +18,8 @@ from ekido_platform import plans
 from ekido_platform.main import Settings, create_app
 from ekido_platform.models import User
 from ekido_platform.payments import PaymentError, RazorpayRail
-from ekido_platform.plans import (ACTIVE, CANCELLED, HALTED, PAID, PAST_DUE, PENDING, PLANS, PlanLimit, PlansService, PlanUsage, TeamPlan,
-                                  tier_for, tier_price_paise)
+from ekido_platform.plans import (ACTIVE, CANCELLED, HALTED, PAID, PAST_DUE, PENDING, PLANS, PlanLimit, PlansService, PlanUsage, RazorpayPlanRecord,
+                                  TeamPlan, tier_for, tier_price_paise)
 
 ORG = "org-1"
 START = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -28,8 +28,16 @@ SMALL_MODEL, BIG_MODEL = LLM_BASES[0], LLM_BASES[1]
 
 
 class FakeSubscriptions:
-    def __init__(self):
-        self.subs, self.calls, self.fail = {}, [], False
+    def __init__(self, *, test_mode=True):
+        self.test_mode = test_mode
+        self.subs, self.plans_created, self.calls, self.fail = {}, [], [], False
+
+    def create_plan(self, *, period, interval, name, amount_paise, currency, description="", notes=None):
+        self.calls.append(("create_plan", name, amount_paise, currency, period, interval))
+        pid = f"plan_lazy_{len(self.plans_created) + 1:03d}"
+        row = {"id": pid, "period": period, "interval": interval, "name": name, "amount": amount_paise, "currency": currency, "description": description, "notes": notes or {}}
+        self.plans_created.append(row)
+        return dict(row)
 
     def create_subscription(self, *, plan_id, total_count, notes):
         self.calls.append(("create", plan_id))
@@ -495,6 +503,38 @@ class RouteTests(unittest.TestCase):
         token = re.search(r"token=([\w-]+)", logs.output[-1]).group(1)
         self.assertEqual(self.client.post("/v1/auth/email/verify", json={"token": token}).status_code, 200)
         self.org = self.client.post("/v1/orgs", json={"name": "Asha"}).json()["org_id"]
+        # Most route tests are about subscribing itself, so the plans page is open for them.
+        self.set_visible(True)
+
+    def set_visible(self, on):
+        from ekido_platform.switches import set_switch
+
+        with Session(self.app.state.engine) as s:
+            set_switch(s, "plans_visible", on)
+
+    def test_hidden_plans_refuse_subscribe_and_change_for_non_admins(self):
+        self.set_visible(False)
+        base = f"/v1/orgs/{self.org}/plan"
+        for path in ("subscribe", "change"):
+            r = self.client.post(f"{base}/{path}", json={"plan": "starter"})
+            self.assertEqual((r.status_code, r.json()["error"]), (403, "PLANS_NOT_OPEN"), path)
+        self.assertEqual(self.gateway.subs, {})
+
+    def test_hidden_plans_still_let_an_admin_subscribe(self):
+        import re
+        from fastapi.testclient import TestClient
+
+        app = create_app(Settings(database_url="sqlite://", _env_file=None, email_sender="log", site_url="https://ekido.example",
+                                  cors_origins=["https://ekido.example"], session_cookie_secure=False, admin_emails=["Asha@Example.com"]))
+        app.state.plans = PlansService(self.gateway, {"starter": "plan_rzp_starter", "business": "plan_rzp_business"}, now=lambda: self.clock)
+        client = TestClient(app)
+        with self.assertLogs("ekido_platform.v1_accounts", level="WARNING") as logs:
+            client.post("/v1/auth/email/start", json={"email": "asha@example.com"})
+        token = re.search(r"token=([\w-]+)", logs.output[-1]).group(1)
+        client.post("/v1/auth/email/verify", json={"token": token})
+        org = client.post("/v1/orgs", json={"name": "Asha"}).json()["org_id"]
+        r = client.post(f"/v1/orgs/{org}/plan/subscribe", json={"plan": "starter"})
+        self.assertEqual(r.status_code, 201)
 
     def test_public_catalogue_lists_plans_and_tier_prices(self):
         from fastapi.testclient import TestClient
@@ -503,8 +543,96 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         body = r.json()
         self.assertTrue(body["prices_provisional"])
+        self.assertTrue(body["plans_visible"])
         self.assertEqual([p["id"] for p in body["plans"]], ["free", "starter", "business"])
         self.assertEqual([t["tier"] for t in body["job_tiers"]], ["small", "medium", "large"])
+        cfg = TestClient(self.app).get("/v1/config")
+        self.assertEqual((cfg.status_code, cfg.json()), (200, {"plans_visible": True}))
+        self.set_visible(False)
+        self.assertEqual(TestClient(self.app).get("/v1/config").json(), {"plans_visible": False})
+
+    def test_lazy_plan_ids_created_in_test_mode_reused_and_synced(self):
+        from ekido_platform.payments import RazorpayRail
+
+        self.app.state.plans = None
+        gateway = FakeSubscriptions(test_mode=True)
+        self.app.state.payment_rail = RazorpayRail(gateway, SECRET)
+        base = f"/v1/orgs/{self.org}/plan"
+
+        first = self.client.post(f"{base}/subscribe", json={"plan": "starter"})
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(len(gateway.plans_created), 1)
+        self.assertEqual(gateway.plans_created[0]["amount"], PLANS["starter"].monthly_total_paise)
+        self.assertEqual(gateway.plans_created[0]["currency"], "INR")
+        self.assertEqual(gateway.plans_created[0]["notes"]["mode"], "test")
+        sid = first.json()["subscription_id"]
+        created_plan_id = gateway.plans_created[0]["id"]
+
+        with Session(self.app.state.engine) as s:
+            stored = s.scalar(select(RazorpayPlanRecord).where(RazorpayPlanRecord.plan_id == "starter"))
+            self.assertIsNotNone(stored)
+            self.assertEqual((stored.razorpay_plan_id, stored.mode), (created_plan_id, "test"))
+            # Simulate a fresh process whose in-memory dict is empty: webhook sync still finds the stored plan id.
+            fresh = PlansService(gateway, {}, allow_lazy_create=True)
+            gateway.charge(sid, datetime.now(timezone.utc))
+            self.assertEqual(fresh.sync_subscription(s, sid), "synced_active")
+
+        changed = self.client.post(f"{base}/change", json={"plan": "business"})
+        self.assertEqual((changed.status_code, changed.json()["plan"]), (200, "business"))
+        self.assertEqual(len(gateway.plans_created), 2)
+        self.assertEqual(gateway.plans_created[1]["amount"], PLANS["business"].monthly_total_paise)
+
+        # Subscribing another team to starter reuses the stored plan id without calling create_plan again.
+        other_org = self.client.post("/v1/orgs", json={"name": "Second"}).json()["org_id"]
+        second = self.client.post(f"/v1/orgs/{other_org}/plan/subscribe", json={"plan": "starter"})
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(len(gateway.plans_created), 2)
+        self.assertEqual(gateway.subs[second.json()["subscription_id"]]["plan_id"], created_plan_id)
+
+    def test_lazy_plan_ids_refused_outside_test_mode(self):
+        from ekido_platform.payments import RazorpayHttpGateway, RazorpayRail
+
+        self.app.state.plans = None
+        gateway = FakeSubscriptions(test_mode=False)
+        self.app.state.payment_rail = RazorpayRail(gateway, SECRET)
+        base = f"/v1/orgs/{self.org}/plan"
+        r = self.client.post(f"{base}/subscribe", json={"plan": "starter"})
+        self.assertEqual((r.status_code, r.json()["error"]), (503, "PAYMENTS_UNAVAILABLE"))
+        self.assertEqual(gateway.plans_created, [])
+
+        svc = PlansService(gateway, {}, allow_lazy_create=True)
+        with Session(self.app.state.engine) as s, self.assertRaises(PaymentError) as caught:
+            svc.subscribe(s, self.org, "starter")
+        self.assertEqual(caught.exception.code, "LIVE_KEY_REFUSED")
+        self.assertEqual(gateway.plans_created, [])
+
+        # RazorpayHttpGateway itself also refuses live keys and non-test mode calls.
+        with self.assertRaises(PaymentError) as caught:
+            RazorpayHttpGateway("rzp_live_abc", "secret")
+        self.assertEqual(caught.exception.code, "LIVE_KEY_REFUSED")
+        test_gw = RazorpayHttpGateway("rzp_test_abc", "secret", opener=lambda req, timeout: None)
+        test_gw.test_mode = False
+        with self.assertRaises(PaymentError) as caught:
+            test_gw.create_plan(period="monthly", interval=1, name="x", amount_paise=100, currency="INR")
+        self.assertEqual(caught.exception.code, "LIVE_KEY_REFUSED")
+
+    def test_http_gateway_create_plan_posts_to_plans_endpoint(self):
+        import io
+        from ekido_platform.payments import RazorpayHttpGateway
+
+        seen = []
+
+        def fake_open(req, timeout):
+            seen.append((req.method, req.full_url, json.loads(req.data.decode())))
+            return io.BytesIO(json.dumps({"id": "plan_http_1"}).encode())
+
+        gw = RazorpayHttpGateway("rzp_test_abc", "secret", opener=fake_open)
+        out = gw.create_plan(period="monthly", interval=1, name="Ekido Starter (test)", amount_paise=117882, currency="INR", description="test", notes={"mode": "test"})
+        self.assertEqual(out["id"], "plan_http_1")
+        self.assertEqual(seen[0][0], "POST")
+        self.assertTrue(seen[0][1].endswith("/plans"))
+        self.assertEqual(seen[0][2]["item"]["amount"], 117882)
+        self.assertEqual(seen[0][2]["item"]["currency"], "INR")
 
     def test_subscribe_change_cancel_and_status(self):
         base = f"/v1/orgs/{self.org}/plan"

@@ -123,6 +123,34 @@ class AdminArea(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/admin/jobs/job-1/cancel", headers={"Origin": "https://evil.example"}).status_code, 403)
         self.assertEqual(StubCoordinator.calls, [])
 
+    def test_plans_visibility_switch_defaults_off_needs_passkey_and_is_audited(self):
+        # Default OFF on public read-only endpoints.
+        self.assertEqual(self.client.get("/v1/config").json(), {"plans_visible": False})
+        self.assertFalse(self.client.get("/v1/plans").json()["plans_visible"])
+        # Non-admins cannot read or change the admin switch.
+        self.assertEqual(self.client.get("/v1/admin/plans/visibility").status_code, 401)
+        self.sign_in("someone@example.com")
+        self.assertEqual(self.client.get("/v1/admin/plans/visibility").status_code, 404)
+        self.assertEqual(self.client.put("/v1/admin/plans/visibility", json={"visible": True}, headers={"Origin": SITE}).status_code, 404)
+        self.client.post("/v1/auth/logout")
+        # Owner with open passkey lock can read; changing requires passkey confirmation.
+        self.sign_in(OWNER)
+        self.assertEqual(self.client.get("/v1/admin/plans/visibility").json(), {"visible": False, "updated_at": None})
+        self.assertEqual(self.client.put("/v1/admin/plans/visibility", json={"visible": True}, headers={"Origin": SITE}).json()["error"], "CONFIRM_NEEDED")
+        self.assertEqual(self.client.get("/v1/config").json(), {"plans_visible": False})
+        # With passkey confirmation: turns on, updates public config & plans catalogue, and is audited.
+        on = self.admin.change("PUT", "/v1/admin/plans/visibility", {"visible": True})
+        self.assertEqual((on.status_code, on.json()), (200, {"visible": True}))
+        self.assertEqual(self.client.get("/v1/config").json(), {"plans_visible": True})
+        self.assertTrue(self.client.get("/v1/plans").json()["plans_visible"])
+        self.assertTrue(self.client.get("/v1/admin/plans/visibility").json()["visible"])
+        off = self.admin.change("PUT", "/v1/admin/plans/visibility", {"visible": False})
+        self.assertEqual((off.status_code, off.json()), (200, {"visible": False}))
+        self.assertEqual(self.client.get("/v1/config").json(), {"plans_visible": False})
+        audit = [a for a in self.client.get("/v1/admin/audit").json() if a["action"] == "plans.visibility"]
+        self.assertEqual([(a["target"], a["outcome"], a["detail"]) for a in audit],
+                         [("plans_visible", "done", {"from": True, "to": False}), ("plans_visible", "done", {"from": False, "to": True})])
+
 
 if __name__ == "__main__":
     unittest.main()

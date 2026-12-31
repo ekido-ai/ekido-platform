@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import threading
 from typing import Callable
 
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, UniqueConstraint, select, update
@@ -111,6 +112,17 @@ class JobAllowance:
 # ---------------------------------------------------------------------------------------------------- tables
 
 
+class RazorpayPlanRecord(Timestamped, Base):
+    """Razorpay test-mode plan ids created lazily when not set in the environment."""
+
+    __tablename__ = "razorpay_plans"
+    plan_id: Mapped[str] = mapped_column(String(16), unique=True)
+    razorpay_plan_id: Mapped[str] = mapped_column(String(64), unique=True)
+    amount_paise: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3), default="INR")
+    mode: Mapped[str] = mapped_column(String(8), default="test")
+
+
 class TeamPlan(Timestamped, Base):
     __tablename__ = "team_plans"
     org_id: Mapped[str] = mapped_column(String(36), unique=True)
@@ -142,10 +154,86 @@ def _aware(moment: datetime | None) -> datetime | None:
 
 
 class PlansService:
-    def __init__(self, gateway: Gateway, razorpay_plan_ids: dict[str, str], now: Callable[[], datetime] | None = None):
-        self.gateway, self.razorpay_plan_ids = gateway, dict(razorpay_plan_ids)
+    def __init__(self, gateway: Gateway, razorpay_plan_ids: dict[str, str] | None = None, now: Callable[[], datetime] | None = None,
+                 *, allow_lazy_create: bool = False):
+        self.gateway = gateway
+        self.razorpay_plan_ids = dict(razorpay_plan_ids or {})
+        self.allow_lazy_create = allow_lazy_create
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._plan_by_remote = {v: k for k, v in self.razorpay_plan_ids.items()}
+        self._plan_lock = threading.Lock()
+
+    def _resolve_plan_id(self, session: Session, plan_id: str) -> str:
+        if plan_id not in PAID:
+            raise PaymentError("BAD_PLAN", "choose starter or business", 422)
+        existing = self.razorpay_plan_ids.get(plan_id)
+        if existing:
+            return existing
+        row = session.scalar(select(RazorpayPlanRecord).where(RazorpayPlanRecord.plan_id == plan_id))
+        if row is not None:
+            self.razorpay_plan_ids[plan_id] = row.razorpay_plan_id
+            self._plan_by_remote[row.razorpay_plan_id] = plan_id
+            return row.razorpay_plan_id
+        if not self.allow_lazy_create:
+            raise PaymentError("BAD_PLAN", "choose starter or business", 422)
+        if getattr(self.gateway, "test_mode", False) is not True:
+            raise PaymentError("LIVE_KEY_REFUSED", "Razorpay plans can only be created in test mode", 500)
+        with self._plan_lock:
+            existing = self.razorpay_plan_ids.get(plan_id)
+            if existing:
+                return existing
+            row = session.scalar(select(RazorpayPlanRecord).where(RazorpayPlanRecord.plan_id == plan_id))
+            if row is not None:
+                self.razorpay_plan_ids[plan_id] = row.razorpay_plan_id
+                self._plan_by_remote[row.razorpay_plan_id] = plan_id
+                return row.razorpay_plan_id
+            plan = PLANS[plan_id]
+            remote = self.gateway.create_plan(
+                period="monthly",
+                interval=1,
+                name=f"Ekido {plan.name} (test)",
+                amount_paise=plan.monthly_total_paise,
+                currency="INR",
+                description=f"Ekido {plan.name} monthly plan ({'provisional test price, ' if PRICES_PROVISIONAL else ''}incl. GST)",
+                notes={"plan": plan.id, "prices_provisional": str(PRICES_PROVISIONAL).lower(), "mode": "test"},
+            )
+            remote_id = remote.get("id")
+            if not remote_id:
+                raise PaymentError("GATEWAY_MISMATCH", "Razorpay did not return a plan", 502)
+            insert_fn = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+            with session.no_autoflush:
+                session.execute(
+                    insert_fn(RazorpayPlanRecord)
+                    .values(
+                        id=new_id(),
+                        created_at=utcnow(),
+                        plan_id=plan.id,
+                        razorpay_plan_id=remote_id,
+                        amount_paise=plan.monthly_total_paise,
+                        currency="INR",
+                        mode="test",
+                    )
+                    .on_conflict_do_nothing(index_elements=["plan_id"])
+                )
+            session.commit()
+            stored = session.scalar(select(RazorpayPlanRecord).where(RazorpayPlanRecord.plan_id == plan_id))
+            chosen = stored.razorpay_plan_id if stored is not None else remote_id
+            self.razorpay_plan_ids[plan_id] = chosen
+            self._plan_by_remote[chosen] = plan_id
+            return chosen
+
+    def _plan_for_remote(self, session: Session, remote_plan_id: str | None) -> str | None:
+        if not remote_plan_id:
+            return None
+        known = self._plan_by_remote.get(remote_plan_id)
+        if known is not None:
+            return known
+        row = session.scalar(select(RazorpayPlanRecord).where(RazorpayPlanRecord.razorpay_plan_id == remote_plan_id))
+        if row is not None and row.plan_id in PAID:
+            self.razorpay_plan_ids[row.plan_id] = row.razorpay_plan_id
+            self._plan_by_remote[row.razorpay_plan_id] = row.plan_id
+            return row.plan_id
+        return None
 
     # -- what plan a team has right now
     def effective_plan(self, session: Session, org_id: str) -> Plan:
@@ -166,12 +254,13 @@ class PlansService:
     # -- subscribing, upgrading, cancelling
     def subscribe(self, session: Session, org_id: str, plan_id: str) -> dict:
         """Start a paid plan. It takes effect only when Razorpay says the first charge went through."""
-        if plan_id not in PAID or plan_id not in self.razorpay_plan_ids:
+        if plan_id not in PAID:
             raise PaymentError("BAD_PLAN", "choose starter or business", 422)
         row = session.scalar(select(TeamPlan).where(TeamPlan.org_id == org_id))
         if row is not None and row.status in (ACTIVE, PAST_DUE, PENDING) and row.subscription_id:
             raise PaymentError("ALREADY_SUBSCRIBED", "this team already has a subscription; change or cancel it instead", 409)
-        remote = self.gateway.create_subscription(plan_id=self.razorpay_plan_ids[plan_id], total_count=120, notes={"org_id": org_id, "plan": plan_id})
+        rzp_plan_id = self._resolve_plan_id(session, plan_id)
+        remote = self.gateway.create_subscription(plan_id=rzp_plan_id, total_count=120, notes={"org_id": org_id, "plan": plan_id})
         if not remote.get("id"):
             raise PaymentError("GATEWAY_MISMATCH", "Razorpay did not return a subscription", 502)
         if row is None:
@@ -185,13 +274,14 @@ class PlansService:
     def change_plan(self, session: Session, org_id: str, plan_id: str) -> dict:
         """Move an active subscription to the other paid plan, from now. Usage so far this period is kept."""
         row = session.scalar(select(TeamPlan).where(TeamPlan.org_id == org_id))
-        if plan_id not in PAID or plan_id not in self.razorpay_plan_ids:
+        if plan_id not in PAID:
             raise PaymentError("BAD_PLAN", "choose starter or business", 422)
         if row is None or row.status != ACTIVE or not row.subscription_id:
             raise PaymentError("NO_SUBSCRIPTION", "this team has no active subscription to change", 409)
         if row.plan == plan_id:
             return self.status(session, org_id)
-        self.gateway.update_subscription(row.subscription_id, plan_id=self.razorpay_plan_ids[plan_id])
+        rzp_plan_id = self._resolve_plan_id(session, plan_id)
+        self.gateway.update_subscription(row.subscription_id, plan_id=rzp_plan_id)
         row.plan = plan_id
         session.commit()
         return self.status(session, org_id)
@@ -215,7 +305,7 @@ class PlansService:
         remote = self.gateway.fetch_subscription(subscription_id)  # raises: nothing is recorded, Razorpay retries
         if remote.get("id") != subscription_id:
             return "needs_review"
-        known = self._plan_by_remote.get(remote.get("plan_id"))
+        known = self._plan_for_remote(session, remote.get("plan_id"))
         if known is None:
             return "needs_review"  # a plan we don't know: change nothing
         status = remote.get("status")
