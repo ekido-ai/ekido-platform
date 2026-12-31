@@ -16,7 +16,7 @@ Status: prototype. Payments run in Razorpay test mode (no real money). Training 
 - Manages accounts, teams, API keys, datasets, quotes, invoices, and data-export requests.
 - Submits training jobs to `ekido-coordinator` and handles Razorpay test-mode payment flows.
 - Acts as the authorization and usage authority for `ekido-inference`.
-- Optionally encrypts stored dataset rows with `data_lock` (see [`docs/data-lock.md`](docs/data-lock.md)).
+- Optionally encrypts stored dataset rows with `data_lock`.
 - Listens on port `8010` and returns `X-Request-Id` on every HTTP response.
 
 ## How it fits in Ekido
@@ -95,14 +95,13 @@ DATABASE_URL="$SERVICE_URL" python -m alembic -c alembic/alembic.ini downgrade b
 | `LOCAL_WRAP_IDENTITY` | Age secret identity when `DATA_KEY_WRAP=local` |
 | `KMS_KEY_ID` / `KMS_REGION` | KMS key alias and region when `DATA_KEY_WRAP=kms` |
 
-Losing the wrapping key makes locked rows unreadable, so read [`docs/data-lock.md`](docs/data-lock.md) first. To encrypt existing plain rows once `DATA_KEY_WRAP` is configured (after migration `0013`), run:
+Losing the wrapping key makes locked rows unreadable, so back it up first. To encrypt existing plain rows once `DATA_KEY_WRAP` is configured (after migration `0013`), run:
 
 ```bash
 python -m ekido_platform.data_lock --dry-run
 python -m ekido_platform.data_lock
 ```
 
-Additional docs: [`docs/assistant-preview.md`](docs/assistant-preview.md), [`docs/inference-authority.md`](docs/inference-authority.md), and [`docs/savings-evidence.md`](docs/savings-evidence.md).
 
 ## Contributing
 
