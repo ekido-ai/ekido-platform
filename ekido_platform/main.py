@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     # The tasks for which Ekido may write more examples from a few (docs: distill-gen-v1.md in ekido-core), as recipe ids with commas.
     # Empty (default) switches it off: no quote can ask for it. A task belongs here only after it has passed our own test.
     few_examples_recipes: str = ""
+    # The tasks for which customers may choose the 1.5B model, as recipe ids with commas. Empty (default): 0.5B only. Turn a task on only
+    # when enough provider devices are set up to check 1.5B models (the coordinator's VERIFIER_PROVIDERS).
+    large_model_recipes: str = ""
     # Operator-managed evidence and per-model manifests; empty disables savings reports.
     savings_evidence_root: str = ""
     assistant_engine_url: str = ""
@@ -234,7 +237,8 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None, *
 
     # Ticket C9: recipes, datasets, quotes and orders. The rail and key id are read per request (tests set the rail).
     few_examples = frozenset(name.strip() for name in settings.few_examples_recipes.split(",") if name.strip())
-    app.include_router(build_datasets_router(engine, principal, wrapper=wrapper, proxies=proxies, few_examples=few_examples, payment_rail=lambda: getattr(app.state, "payment_rail", None),
+    large_models = frozenset(name.strip() for name in settings.large_model_recipes.split(",") if name.strip())
+    app.include_router(build_datasets_router(engine, principal, wrapper=wrapper, proxies=proxies, few_examples=few_examples, large_models=large_models, payment_rail=lambda: getattr(app.state, "payment_rail", None),
                                              razorpay_key_id=lambda: settings.razorpay_key_id if getattr(app.state, "payment_rail", None) else ""))
 
     app.state.devices_call = v1_bulk_runs.devices_client(settings.devices_url, settings.devices_token)  # tests replace this

@@ -87,17 +87,34 @@ class NewDataset(BaseModel):
 class NewQuote(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_id: str = Field(max_length=36)
+    recipe_id: str | None = Field(default=None, max_length=64)  # the API contract's JobProposal sends it; it must match the dataset
     base_model: str = Field(default=LLM_BASES[0], max_length=100)
     hosting_requests_per_month: int = Field(default=0, ge=0, le=10_000_000)
     distill: bool = False  # ask for generated examples as well (the one quote then covers both steps)
 
 
-def recipe_view(r, few_examples: frozenset[str] = frozenset()) -> dict[str, Any]:
+# The API contract names models in short form (qwen2.5-1.5b-instruct); quotes and job specs use the full id.
+SHORT_MODEL = {model: model.rsplit("/", 1)[-1].lower() for model in LLM_BASES}
+FULL_MODEL = {short: model for model, short in SHORT_MODEL.items()}
+SMALL_MODEL = LLM_BASES[0]
+
+
+def full_model_id(name: str) -> str:
+    """The full model id for a short or full name; unknown names pass through for make_quote to refuse."""
+    return FULL_MODEL.get(name.lower(), name)
+
+
+def base_models_for(recipe_id: str, large_models: frozenset[str]) -> list[str]:
+    """The models a customer may choose for this recipe, short form. Bigger ones only where turned on."""
+    return [SHORT_MODEL[m] for m in LLM_BASES if m == SMALL_MODEL or recipe_id in large_models]
+
+
+def recipe_view(r, few_examples: frozenset[str] = frozenset(), large_models: frozenset[str] = frozenset()) -> dict[str, Any]:
     source, target = r.columns
     offered = r.recipe_id in few_examples
     view: dict[str, Any] = {"recipe_id": r.recipe_id, "title": r.title, "task": r.task, "columns": {"input": source, "answer": target},
                             "labels": list(r.labels), "metric": r.metric, "floor": r.floor, "quality_terms": r.plain_words(100).replace("100 ", ""),
-                            "few_examples": offered}
+                            "few_examples": offered, "base_models": base_models_for(r.recipe_id, large_models)}
     if offered:
         view["few_examples_limits"] = {"min_train_rows": MIN_SEED_ROWS, "max_train_rows": distill_contract.MAX_SEED_ROWS,
                                        "min_test_rows": MIN_TEST_ROWS}
@@ -270,7 +287,8 @@ def recipe_job(quote: dict, dataset: Dataset, content: bytes) -> tuple[dict, dic
 
 
 def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Callable[[], Any] = lambda: None,
-                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = (), *, few_examples: frozenset[str] = frozenset(), wrapper: data_lock.IdentityWrapper | None) -> APIRouter:
+                          razorpay_key_id: Callable[[], str] = lambda: "", proxies: Networks = (), *, few_examples: frozenset[str] = frozenset(), wrapper: data_lock.IdentityWrapper | None,
+                          large_models: frozenset[str] = frozenset()) -> APIRouter:
     router = APIRouter(prefix="/v1")
 
     def db():
@@ -279,13 +297,13 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
 
     @router.get("/recipes", tags=["recipes"])
     def recipes() -> list[dict[str, Any]]:
-        return [recipe_view(r, few_examples) for r in RECIPES.values()]
+        return [recipe_view(r, few_examples, large_models) for r in RECIPES.values()]
 
     @router.get("/recipes/{recipe_id}", tags=["recipes"])
     def one_recipe(recipe_id: str) -> dict[str, Any]:
         if recipe_id not in RECIPES:
             raise AccountError("NOT_FOUND", "No such recipe.", 404)
-        return recipe_view(RECIPES[recipe_id], few_examples)
+        return recipe_view(RECIPES[recipe_id], few_examples, large_models)
 
     estimate_limiter = EstimateLimiter(ESTIMATE_LIMIT, ESTIMATE_WINDOW)
 
@@ -332,6 +350,11 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
         dataset = session.get(Dataset, body.dataset_id)
         if dataset is None or dataset.org_id != org_id:
             raise AccountError("NOT_FOUND", "No such dataset.", 404)
+        if body.recipe_id is not None and body.recipe_id != dataset.recipe_id:
+            raise AccountError("RECIPE_MISMATCH", "This dataset was uploaded for another task.", 422)
+        base_model = full_model_id(body.base_model)
+        if base_model in LLM_BASES and base_model != SMALL_MODEL and dataset.recipe_id not in large_models:
+            raise AccountError("MODEL_UNAVAILABLE", "The bigger model isn't offered for this task yet.", 409)
         if body.distill:  # refused here, before anyone pays for something that cannot start
             if dataset.recipe_id not in few_examples:
                 raise AccountError("FEW_EXAMPLES_UNAVAILABLE", "Ekido can't write more examples for this task yet.", 409)
@@ -342,7 +365,7 @@ def build_datasets_router(engine: Engine, principal: Callable, payment_rail: Cal
                 raise AccountError("TOO_MANY_SEEDS", f"Ekido writes more examples from at most {distill_contract.MAX_SEED_ROWS} training rows. "
                                    "With this many, train on your own rows.", 422)
         try:
-            quote = make_quote(recipe_id=dataset.recipe_id, base_model=body.base_model, train_rows=dataset.train_rows, test_rows=dataset.test_rows,
+            quote = make_quote(recipe_id=dataset.recipe_id, base_model=base_model, train_rows=dataset.train_rows, test_rows=dataset.test_rows,
                                dataset_sha256=dataset.sha256, distill=body.distill, hosting_requests_per_month=body.hosting_requests_per_month)
         except QuoteError as exc:
             raise AccountError("QUOTE_REFUSED", str(exc), 422) from None

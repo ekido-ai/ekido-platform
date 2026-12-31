@@ -28,7 +28,7 @@ class SwitchedOn(Offer):
         invoice = self.client("asha@example.com").get("/v1/recipes/invoice-fields").json()
         self.assertIs(invoice["few_examples"], False)
         self.assertNotIn("few_examples_limits", invoice)
-        self.assertEqual(set(invoice), {"recipe_id", "title", "task", "columns", "labels", "metric", "floor", "quality_terms", "few_examples"})
+        self.assertEqual(set(invoice), {"recipe_id", "title", "task", "columns", "labels", "metric", "floor", "quality_terms", "few_examples", "base_models"})
 
     def test_an_offered_task_gets_one_price_for_both_steps(self):
         r = self.quote()

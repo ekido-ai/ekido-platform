@@ -102,11 +102,12 @@ def jsonl(rows):
 
 class Base(unittest.TestCase):
     OFFERED = "ticket-sorter-hinglish, review-sentiment"
+    LARGE = ""
 
     def setUp(self):
         tmp = tempfile.mkdtemp()
         self.app = create_app(Settings(database_url=f"sqlite:///{os.path.join(tmp, 'p.db')}", _env_file=None, email_sender="log", site_url="https://ekido.example",
-                                       cors_origins=["https://ekido.example"], session_cookie_secure=False, internal_token=TOKEN, few_examples_recipes=self.OFFERED,
+                                       cors_origins=["https://ekido.example"], session_cookie_secure=False, internal_token=TOKEN, few_examples_recipes=self.OFFERED, large_model_recipes=self.LARGE,
                                        razorpay_key_id="rzp_test_abc", razorpay_key_secret="s", razorpay_webhook_secret="w"))
         self.engine = self.app.state.engine
         self.razorpay = FakeRazorpay()
